@@ -561,12 +561,60 @@ def analyze_policy_candidates(
             )
 
         paragraph_lookup = dict(paragraphs_by_policy[policy_key])
-        evidence = "\n\n".join(
-            _extract_policy_sentences(
+        open_exception_numbers = {
+            number
+            for number in citation_numbers
+            if re.search(
+                r"\b(?:provided that|subject to|except that)\s*:\s*$",
+                _extract_policy_sentences(
+                    paragraph_lookup[number]["paragraph"], policy_key
+                ),
+                re.I,
+            )
+        }
+        supplemental_number = None
+        if open_exception_numbers:
+            for number, paragraph, _ in normalized_sources:
+                if number <= max(open_exception_numbers) or number in citation_numbers:
+                    continue
+                source_evidence = _extract_policy_sentences(
+                    paragraph["paragraph"], policy_key
+                )
+                complete_sentences = re.split(
+                    r"(?<=[.!?])\s+", source_evidence.strip()
+                )
+                if any(
+                    sentence.rstrip().endswith((".", "!", "?"))
+                    and _policy_has_exception(sentence, policy_key)
+                    for sentence in complete_sentences
+                ):
+                    supplemental_number = number
+                    break
+
+        if supplemental_number is not None:
+            citation_numbers = sorted(
+                set(citation_numbers + [supplemental_number])
+            )
+
+        evidence_parts = []
+        for number in citation_numbers:
+            source_evidence = _extract_policy_sentences(
                 paragraph_lookup[number]["paragraph"], policy_key
             )
-            for number in citation_numbers
-        )
+            if number in open_exception_numbers and supplemental_number is not None:
+                sentences = re.split(
+                    r"(?<=[.!?])\s+", source_evidence.strip()
+                )
+                if sentences and re.search(
+                    r"\b(?:provided that|subject to|except that)\s*:\s*$",
+                    sentences[-1],
+                    re.I,
+                ):
+                    sentences.pop()
+                    source_evidence = " ".join(sentences).strip()
+            if source_evidence:
+                evidence_parts.append(source_evidence)
+        evidence = "\n\n".join(evidence_parts)
 
         # Rebuild evidence from source sentences so it is always verbatim.
         if evidence and _policy_has_exception(evidence, policy_key):

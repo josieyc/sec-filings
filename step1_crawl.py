@@ -265,6 +265,12 @@ def _is_non_policy_pledge_paragraph(text: str) -> bool:
         for sentence in pledge_sentences
     )
 
+def _is_page_furniture(text: str) -> bool:
+    return (
+        text.casefold() == "table of contents"
+        or re.fullmatch(r"\d{1,4}", text) is not None
+    )
+
 def _merge_continued_paragraphs(parser: _ParagraphParser) -> list[tuple[str, str]]:
     merged: list[tuple[str, str]] = []
     structural_tags = {"tr", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6"}
@@ -279,8 +285,17 @@ def _merge_continued_paragraphs(parser: _ParagraphParser) -> list[tuple[str, str
         )
 
     for text, tag in zip(parser.paragraphs, parser.paragraph_tags):
-        if merged:
-            previous_text, previous_tag = merged[-1]
+        if _is_page_furniture(text):
+            merged.append((text, tag))
+            continue
+        previous_index = len(merged) - 1
+        while (
+            previous_index >= 0
+            and _is_page_furniture(merged[previous_index][0])
+        ):
+            previous_index -= 1
+        if previous_index >= 0:
+            previous_text, previous_tag = merged[previous_index]
             first_character = text.lstrip()[:1]
             can_join = (
                 first_character.isalpha()
@@ -290,7 +305,8 @@ def _merge_continued_paragraphs(parser: _ParagraphParser) -> list[tuple[str, str
                 and not is_boundary(text, tag)
             )
             if can_join:
-                merged[-1] = (f"{previous_text} {text}", previous_tag)
+                merged[previous_index] = (f"{previous_text} {text}", previous_tag)
+                del merged[previous_index + 1 :]
                 continue
         merged.append((text, tag))
 
@@ -333,10 +349,7 @@ def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
 
         if tag == "tr":
             active_policy_categories = []
-        if (
-            text.casefold() == "table of contents"
-            or re.fullmatch(r"\d{1,4}", text)
-        ):
+        if _is_page_furniture(text):
             active_policy_categories = []
             continue
         if text in parser.formatted_heading_text:

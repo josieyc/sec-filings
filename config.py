@@ -111,7 +111,7 @@ Evaluate **anti-pledging** and **anti-hedging** policies independently using par
 ### 2. Strict Exclusions (Code as `prohibition_status = 0`)
 Treat the following as **NO adopted policy** and exclude them completely:
 1. **Explicit "No Policy" disclosures:** SEC Item 407(i) statements indicating the company has not adopted policies or practices regarding hedging or pledging.
-2. **Equity plan transferability boilerplate:** Provisions titled or describing "Non-Transferability of Awards" or restrictions solely on transferring/pledging unvested equity grants (e.g., "other than by will or the laws of descent and distribution").
+2. **Equity plan transferability boilerplate:** Provisions titled or describing "Non-Transferability of Awards" or restrictions solely on transferring/pledging unvested equity grants. Treat clauses such as "Restricted Stock Units may not be sold, transferred, pledged..." and "No Grantee shall ... pledge..." as plan-specific transfer restrictions, not insider anti-pledging policies, when they apply only to awards or shares under the plan. Do not infer a general policy on insiders' owned company shares from an equity-plan restriction.
 3. **Share-pledge disclosures without a policy:** Beneficial ownership table footnotes or narratives merely reporting the number of shares currently pledged by specific directors, officers, or shareholders.
 4. **Non-binding governance commentary:** Shareholder proposals advocating for a policy, proxy advisor commentary, or generic compensation risk discussions that do not establish an actual corporate restriction.
 5. **Corporate operational hedging:** Disclosures describing the company's own foreign exchange, interest rate, or commodity risk-management hedging.
@@ -139,6 +139,7 @@ For each policy (`anti_pledging` and `anti_hedging`), evaluate and return an obj
 
 - **`evidence`** (`string`; **must be `""` if `prohibition_status` is `0`**):
   Copy one or more **complete, verbatim sentences** (from the opening capital letter to the terminal punctuation mark) directly from the candidate paragraphs that establish the policy, its scope, and any exceptions. Never paraphrase, alter wording, or truncate the start or middle of a sentence. Join multiple sentences with a single space in order of appearance.
+  If a paragraph ends an exception introduction with a colon (for example, "provided that:"), cite a complete source sentence that states the resulting exception instead of ending the evidence at the colon.
 
 - **`citation_paragraphs`** (`string`; **must be `""` if `prohibition_status` is `0`**):
   Comma-separated ascending paragraph numbers supporting the extracted evidence (e.g., `"1, 2"`).
@@ -147,11 +148,12 @@ For each policy (`anti_pledging` and `anti_hedging`), evaluate and return an obj
 Return ONLY a single valid, minified JSON object matching this exact schema—no markdown code fences, no preamble, and no commentary:
 {"anti_pledging":{"prohibition_status":1,"scope_object_score":1,"wording_rigor_score":1,"evidence":"Complete verbatim sentence(s).","citation_paragraphs":"1"},"anti_hedging":{"prohibition_status":0,"scope_object_score":0,"wording_rigor_score":0,"evidence":"","citation_paragraphs":""}}"""
 
+# 1. 拆分強詞彙與需上下文詞彙（或維持原本 TERM_PATTERNS 介面並搭配下方判定）
 TERM_PATTERNS = {
     "anti-pledging related term": re.compile(
         r"\b(?:pledg\w*|anti[- ]?pledg\w*|margin\s+accounts?|"
         r"margin\s+loans?|collateral\w*|hypothecat\w*|"
-        r"security\s+for\s+a\s+loan)\b",
+        r"security\s+for\s+(?:a\s+)?loans?)\b",
         re.I,
     ),
     "anti-hedging related term": re.compile(
@@ -165,20 +167,22 @@ TERM_PATTERNS = {
     ),
 }
 
+# 2. 修正 ban\w* 誤抓 bank 的問題，並補齊「未採行政策」句型
 POLICY_SIGNAL = re.compile(
-    r"\b(?:policy|policies|prohibit\w*|ban\w*|restrict\w*|"
-    r"may not|must not|shall not|not permitted|not allowed)\b",
+    r"\b(?:polic(?:y|ies)|prohibit\w*|ban(?:s|ned|ning)?|restrict\w*|"
+    r"may\s+not|must\s+not|shall\s+not|not\s+permitted|not\s+allowed|"
+    r"against\s+(?:hedg\w*|pledg\w*))\b",
     re.I,
 )
 
 POLICY_BODY_VERB_SIGNAL = re.compile(
-    r"\b(?:prohibit\w*|ban\w*|restrict\w*|"
-    r"may not|must not|shall not|not permitted|not allowed|"
-    r"has adopted|have adopted|has not adopted|does not permit|"
-    r"strongly discourag\w*|discourag\w*)\b",
+    r"\b(?:prohibit\w*|ban(?:s|ned|ning)?|restrict\w*|"
+    r"may\s+not|must\s+not|shall\s+not|not\s+permitted|not\s+allowed|"
+    r"(?:has|have)\s+(?:not\s+)?adopted|"
+    r"do(?:es)?\s+not\s+(?:permit|allow|have|maintain|prohibit)|"
+    r"(?:strongly\s+)?discourag\w*)\b",
     re.I,
 )
-
 POLICY_EXCEPTION_SIGNAL = re.compile(
     r"\b(?:unless|exceptions?|except(?:\s+(?:for|as|under))?|waiv\w*|hardship|"
     r"pre[- ]?approval|prior approval|pre[- ]?clearance|"
@@ -245,10 +249,14 @@ SHARE_PLEDGE_DISCLOSURE_PATTERN = re.compile(
 )
 
 AWARD_PLEDGE_RESTRICTION_PATTERN = re.compile(
-    r"\b(?:incentive\s+(?:stock|equity)\s+programs?|"
-    r"equity\s+(?:incentive\s+)?plans?|awards?|grants?)\b"
-    r".{0,160}\b(?:assign\w*|pledge\w*|alienat\w*|"
-    r"hypothecat\w*|transfer\w*)\b",
+    r"(?:\b(?:incentive\s+(?:stock|equity)\s+programs?|"
+    r"equity\s+(?:incentive\s+)?plans?|awards?|grants?|"
+    r"restricted\s+stock\s+units?|rsus?)\b"
+    r".{0,160}\b(?:sell\w*|sold|assign\w*|pledge\w*|alienat\w*|"
+    r"hypothecat\w*|transfer\w*|encumber\w*)\b|"
+    r"\b(?:grantees?|participants?)\b.{0,160}"
+    r"\b(?:assign\w*|pledge\w*|alienat\w*|hypothecat\w*|"
+    r"transfer\w*|encumber\w*)\b)",
     re.I,
 )
 
