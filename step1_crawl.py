@@ -1,0 +1,677 @@
+from __future__ import annotations
+
+import argparse
+import csv
+import os
+import re
+import sys
+import time
+import unicodedata
+import zipfile
+from html.parser import HTMLParser
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+from xml.etree import ElementTree as ET
+
+from config import (
+    AWARD_PLEDGE_RESTRICTION_PATTERN,
+    BLOCK_TAGS,
+    CHECKPOINT_EVERY,
+    COMPLETED_STATUSES,
+    DETAIL_OUTPUT_FIELDS,
+    IGNORED_TAGS,
+    MAIN_OUTPUT_FIELDS,
+    POLICY_ACTIVITY_HEADING_PATTERN,
+    POLICY_BODY_VERB_SIGNAL,
+    POLICY_SECTION_HEADING_PATTERN,
+    POLICY_SIGNAL,
+    PROGRESS_EVERY,
+    SHARE_PLEDGE_DISCLOSURE_PATTERN,
+    STEP1_OUTPUT_DIR_DEFAULT,
+    TERM_PATTERNS,
+    VOID_TAGS,
+    WORKBOOK_DEFAULT,
+    XLSX_SNAPSHOT_EVERY,
+)
+from common import (
+    _ProgressReporter,
+    _detail_rows,
+    _filing_year,
+    _primary_key,
+    _read_processed_rows,
+    _result_row,
+    _snapshot_years,
+    _flush_year_progress,
+    _progress_paths,
+    _remove_progress_files,
+    _year_output_path,
+    read_workbook_records,
+    validate_user_agent,
+)
+
+def fetch_filing(
+    url: str,
+    user_agent: str,
+    retries: int = 3,
+    retry_backoff: float = 1.0,
+    timeout: float = 45,
+) -> str:
+    """Download an SEC filing with bounded retries for transient failures."""
+    if retries < 1:
+        raise ValueError("retries must be 1 or greater.")
+    if retry_backoff < 0:
+        raise ValueError("retry_backoff must be non-negative.")
+    if timeout <= 0:
+        raise ValueError("timeout must be greater than zero.")
+
+    normalized_url = url.strip().replace("http://www.sec.gov/", "https://www.sec.gov/")
+    request = Request(
+        normalized_url,
+        headers={"User-Agent": user_agent, "Accept": "text/html,text/plain,*/*"},
+    )
+
+    last_error: HTTPError | URLError | TimeoutError | OSError | ValueError | None = None
+    for attempt in range(1, retries + 1):
+        try:
+            with urlopen(request, timeout=timeout) as response:
+                charset = response.headers.get_content_charset() or "utf-8"
+                content = response.read().decode(charset, errors="replace")
+                if not content.strip():
+                    raise ValueError("SEC returned an empty response.")
+                return content
+        except HTTPError as error:
+            last_error = error
+            transient = error.code in {429, 500, 502, 503, 504}
+            if not transient or attempt == retries:
+                raise
+        except (URLError, TimeoutError, OSError, ValueError) as error:
+            last_error = error
+            if attempt == retries:
+                raise
+
+        delay = retry_backoff * (2 ** (attempt - 1))
+        print(
+            f"Retrying SEC download in {delay:.1f}s "
+            f"(attempt {attempt}/{retries}): {last_error}",
+            file=sys.stderr,
+        )
+        if delay > 0:
+            time.sleep(delay)
+
+    raise RuntimeError("SEC download retry loop unexpectedly ended.")
+
+def extract_def14a_html(submission: str) -> str:
+    for document in re.findall(
+        r"<DOCUMENT>(.*?)</DOCUMENT>", submission, flags=re.IGNORECASE | re.DOTALL
+    ):
+        form_match = re.search(r"<TYPE>\s*([^\r\n<]+)", document, re.IGNORECASE)
+        text_match = re.search(
+            r"<TEXT>(.*?)</TEXT>", document, flags=re.IGNORECASE | re.DOTALL
+        )
+        if form_match and form_match.group(1).strip().upper().startswith("DEF 14A"):
+            if text_match:
+                return text_match.group(1)
+    if "<html" in submission.casefold() or "<body" in submission.casefold():
+        return submission
+    raise ValueError("Could not find a DEF 14A HTML document in the SEC response.")
+
+class _ParagraphParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.frames: list[dict[str, Any]] = []
+        self.ignored: list[str] = []
+        self.paragraphs: list[str] = []
+        self.paragraph_tags: list[str] = []
+        self.excluded_paragraph_text: set[str] = set()
+        self.heading_text: set[str] = set()
+        self.formatted_heading_text: set[str] = set()
+        self.active_excluded_section_level: int | None = None
+        self.bold_depth = 0
+        self.excluded_section_pattern = re.compile(
+            r"\b(?:non[- ]?transferability|nontransferability|"
+            r"transferability)\b.{0,60}\b(?:of\s+)?(?:awards?|grants?)\b",
+            re.I,
+        )
+
+    def _inside_table_row(self) -> bool:
+        return any(frame["tag"] == "tr" for frame in self.frames)
+
+    def _emit_frame_text(self, frame: dict[str, Any]) -> None:
+        raw_text = "".join(frame["parts"])
+        text = re.sub(
+            r"\s+",
+            " ",
+            "".join(
+                character
+                for character in raw_text
+                if unicodedata.category(character) != "Cf"
+            ),
+        ).strip()
+        emphasized_text = re.sub(
+            r"\s+", " ", "".join(frame["emphasized_parts"])
+        ).strip()
+        frame["parts"].clear()
+        frame["emphasized_parts"].clear()
+        if not text:
+            return
+
+        heading_match = re.fullmatch(r"h([1-6])", frame["tag"], re.I)
+        if heading_match:
+            level = int(heading_match.group(1))
+            self.heading_text.add(text)
+            if self.excluded_section_pattern.search(text):
+                self.active_excluded_section_level = level
+            elif (
+                self.active_excluded_section_level is not None
+                and level <= self.active_excluded_section_level
+            ):
+                self.active_excluded_section_level = None
+        elif (
+            frame["tag"].casefold() in {"p", "div", "center"}
+            and len(text) <= 180
+            and len(re.sub(r"\s+", "", emphasized_text))
+            >= 0.8 * len(re.sub(r"\s+", "", text))
+            and not text.endswith((".", "!", "?", ";", ":"))
+        ):
+            self.formatted_heading_text.add(text)
+        elif self.active_excluded_section_level is not None:
+            self.excluded_paragraph_text.add(text)
+        self.paragraphs.append(text)
+        self.paragraph_tags.append(frame["tag"])
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attributes = dict(attrs)
+        style = (attributes.get("style") or "").casefold().replace(" ", "")
+        hidden = (
+            "hidden" in attributes
+            or (attributes.get("aria-hidden") or "").casefold() == "true"
+            or "display:none" in style
+            or "visibility:hidden" in style
+        )
+        if self.ignored:
+            if tag not in VOID_TAGS:
+                self.ignored.append(tag)
+            return
+        if tag in IGNORED_TAGS or hidden:
+            if tag not in VOID_TAGS:
+                self.ignored.append(tag)
+            return
+        if tag in {"b", "strong"}:
+            self.bold_depth += 1
+        if tag in BLOCK_TAGS:
+            if self._inside_table_row() and tag != "tr":
+                self.frames[-1]["parts"].append(" ")
+                return
+            if self.frames:
+                self._emit_frame_text(self.frames[-1])
+            self.frames.append(
+                {"tag": tag, "parts": [], "emphasized_parts": []}
+            )
+        elif tag in {"td", "th"} and self._inside_table_row():
+            self.frames[-1]["parts"].append(" ")
+        elif tag == "br" and self.frames:
+            self.frames[-1]["parts"].append(" ")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        self.handle_starttag(tag, attrs)
+        self.handle_endtag(tag)
+
+    def handle_endtag(self, tag: str) -> None:
+        if self.ignored:
+            for index in range(len(self.ignored) - 1, -1, -1):
+                if self.ignored[index] == tag:
+                    del self.ignored[index:]
+                    break
+            return
+        if tag in {"b", "strong"}:
+            self.bold_depth = max(0, self.bold_depth - 1)
+        if tag in BLOCK_TAGS and tag != "tr" and self._inside_table_row():
+            self.frames[-1]["parts"].append(" ")
+            return
+        if tag in {"td", "th"} and self._inside_table_row():
+            self.frames[-1]["parts"].append(" ")
+            return
+        for index in range(len(self.frames) - 1, -1, -1):
+            if self.frames[index]["tag"] == tag:
+                while len(self.frames) > index:
+                    frame = self.frames.pop()
+                    self._emit_frame_text(frame)
+                return
+
+    def handle_data(self, data: str) -> None:
+        if self.frames and not self.ignored:
+            self.frames[-1]["parts"].append(data)
+            if self.bold_depth:
+                self.frames[-1]["emphasized_parts"].append(data)
+
+    def close(self) -> None:
+        super().close()
+        while self.frames:
+            frame = self.frames.pop()
+            self._emit_frame_text(frame)
+
+def _is_non_policy_pledge_paragraph(text: str) -> bool:
+    if TERM_PATTERNS["anti-hedging related term"].search(text):
+        return False
+    pledge_sentences = [
+        sentence
+        for sentence in re.split(r"(?<=[.!?])\s+", text)
+        if TERM_PATTERNS["anti-pledging related term"].search(sentence)
+    ]
+    return bool(pledge_sentences) and all(
+        SHARE_PLEDGE_DISCLOSURE_PATTERN.search(sentence)
+        or AWARD_PLEDGE_RESTRICTION_PATTERN.search(sentence)
+        for sentence in pledge_sentences
+    )
+
+def _merge_continued_paragraphs(parser: _ParagraphParser) -> list[tuple[str, str]]:
+    merged: list[tuple[str, str]] = []
+    structural_tags = {"tr", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6"}
+
+    def is_boundary(text: str, tag: str) -> bool:
+        return (
+            tag.casefold() in structural_tags
+            or text in parser.heading_text
+            or text in parser.formatted_heading_text
+            or text in parser.excluded_paragraph_text
+            or POLICY_ACTIVITY_HEADING_PATTERN.fullmatch(text.strip()) is not None
+        )
+
+    for text, tag in zip(parser.paragraphs, parser.paragraph_tags):
+        if merged:
+            previous_text, previous_tag = merged[-1]
+            first_character = text.lstrip()[:1]
+            can_join = (
+                first_character.isalpha()
+                and first_character.islower()
+                and not previous_text.rstrip().endswith((".", "!", "?", ";"))
+                and not is_boundary(previous_text, previous_tag)
+                and not is_boundary(text, tag)
+            )
+            if can_join:
+                merged[-1] = (f"{previous_text} {text}", previous_tag)
+                continue
+        merged.append((text, tag))
+
+    return merged
+
+def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
+    parser = _ParagraphParser()
+    parser.feed(html_text)
+    parser.close()
+
+    seen: set[str] = set()
+    paragraphs: list[dict[str, str]] = []
+
+    active_policy_categories: list[str] = []
+    for text, tag in _merge_continued_paragraphs(parser):
+        is_pure_policy_heading = (
+            POLICY_SECTION_HEADING_PATTERN.search(text) is not None
+            and (
+                text in parser.heading_text or text in parser.formatted_heading_text
+                or (
+                    len(text) <= 120
+                    and POLICY_BODY_VERB_SIGNAL.search(text) is None
+                )
+            )
+        )
+        if is_pure_policy_heading:
+            if tag == "tr":
+                # Table-of-contents rows can look like policy section headings.
+                active_policy_categories = []
+                continue
+            active_policy_categories = [
+                category
+                for category, pattern in TERM_PATTERNS.items()
+                if pattern.search(text)
+            ]
+            continue
+
+        if tag == "dt" or tag == "dd" or re.fullmatch(r"h[1-6]", tag, re.I):
+            active_policy_categories = []
+
+        if tag == "tr":
+            active_policy_categories = []
+        if (
+            text.casefold() == "table of contents"
+            or re.fullmatch(r"\d{1,4}", text)
+        ):
+            active_policy_categories = []
+            continue
+        if text in parser.formatted_heading_text:
+            active_policy_categories = []
+
+        if POLICY_ACTIVITY_HEADING_PATTERN.fullmatch(text.strip()):
+            active_policy_categories = []
+            continue
+        if (
+            text in parser.heading_text
+            or text in parser.excluded_paragraph_text
+            or parser.excluded_section_pattern.search(text)
+        ):
+            continue
+        if _is_non_policy_pledge_paragraph(text):
+            continue
+        if text in seen:
+            continue
+
+        categories = [
+            category
+            for category, pattern in TERM_PATTERNS.items()
+            if pattern.search(text)
+        ]
+        has_term_match = bool(categories)
+        is_policy_section_context = bool(active_policy_categories)
+        if is_policy_section_context:
+            categories = list(dict.fromkeys(categories + active_policy_categories))
+        if not categories:
+            continue
+
+        seen.add(text)
+        if POLICY_SIGNAL.search(text):
+            signal = "Possible policy or restriction; manual review required"
+        elif is_policy_section_context and not has_term_match:
+            signal = "Policy-section context; manual review required"
+        else:
+            signal = "Term match only; manual review required"
+        paragraphs.append(
+            {
+                "categories": "；".join(categories),
+                "policy_signal": signal,
+                "paragraph": text,
+            }
+        )
+
+    # 將含政策限制訊號的段落排在前面，優先保留較相關的候選內容。
+    paragraphs.sort(
+        key=lambda item: 0 if POLICY_SIGNAL.search(item["paragraph"]) else 1
+    )
+    return paragraphs
+
+def scan_workbook(
+    input_path: str,
+    output_dir: str,
+    user_agent: str,
+    start_row: int,
+    end_row: int | None,
+    delay: float,
+    resume: bool = False,
+    retries: int = 3,
+    retry_backoff: float = 1.0,
+    start_year: int | None = None,
+    end_year: int | None = None,
+) -> tuple[int, int]:
+    if start_year is not None and end_year is not None and start_year > end_year:
+        raise ValueError("--start-year must be less than or equal to --end-year.")
+
+    scanned = 0
+    mentions_found = 0
+    records_seen = 0
+    resumed_skips = 0
+    last_snapshot_scanned: int | None = None
+    scan_started_at = time.monotonic()
+    os.makedirs(output_dir, exist_ok=True)
+    year_states: dict[str, dict[str, Any]] = {}
+    progress = _ProgressReporter()
+
+    def print_progress(record: dict[str, Any], year_label: str) -> None:
+        elapsed = time.monotonic() - scan_started_at
+        rate = scanned / elapsed if elapsed else 0
+        print(
+            f"Progress: input rows={records_seen}; scanned={scanned}; "
+            f"resumed skips={resumed_skips}; candidates={mentions_found}; "
+            f"average={rate:.2f} filings/s; elapsed={elapsed:.0f}s; "
+            f"last row={record['source_row']} (year={year_label}).",
+            flush=True,
+        )
+
+    try:
+        for record in read_workbook_records(input_path, start_row, end_row):
+            records_seen += 1
+            progress.update(f"Reading Excel row {record['source_row']}")
+            year = _filing_year(record.get("filedate", ""))
+            if (start_year is not None or end_year is not None) and year is None:
+                if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
+                    print_progress(record, "out-of-range")
+                continue
+            if start_year is not None and year is not None and year < start_year:
+                if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
+                    print_progress(record, f"{year:04d}")
+                continue
+            if end_year is not None and year is not None and year > end_year:
+                if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
+                    print_progress(record, f"{year:04d}")
+                continue
+
+            year_label = f"{year:04d}" if year is not None else "unknown"
+            new_year_state = False
+            if year_label not in year_states:
+                new_year_state = True
+                output_path = _year_output_path(output_dir, year)
+                main_progress_path, detail_progress_path = _progress_paths(output_path)
+                processed_rows = (
+                    _read_processed_rows(
+                        output_path, main_progress_path, detail_progress_path
+                    )
+                    if resume
+                    else set()
+                )
+                file_mode = "a" if resume else "w"
+                main_file = open(
+                    main_progress_path, file_mode, encoding="utf-8-sig", newline=""
+                )
+                detail_file = open(
+                    detail_progress_path, file_mode, encoding="utf-8-sig", newline=""
+                )
+                main_writer = csv.DictWriter(
+                    main_file, fieldnames=MAIN_OUTPUT_FIELDS
+                )
+                detail_writer = csv.DictWriter(
+                    detail_file, fieldnames=DETAIL_OUTPUT_FIELDS
+                )
+                if not resume:
+                    main_writer.writeheader()
+                    detail_writer.writeheader()
+                elif processed_rows:
+                    print(
+                        f"Resuming {year_label}: skipping {len(processed_rows)} "
+                        "completed spreadsheet row(s).",
+                        flush=True,
+                    )
+                year_states[year_label] = {
+                    "output_path": output_path,
+                    "main_progress_path": main_progress_path,
+                    "detail_progress_path": detail_progress_path,
+                    "main_file": main_file,
+                    "detail_file": detail_file,
+                    "main_writer": main_writer,
+                    "detail_writer": detail_writer,
+                    "processed_rows": processed_rows,
+                    "dirty": True,
+                }
+
+            state = year_states[year_label]
+            primary_key = _primary_key(record)
+            if primary_key in state["processed_rows"]:
+                resumed_skips += 1
+                if new_year_state:
+                    progress.update(
+                        f"Creating workbook for year {year_label} from resume data"
+                    )
+                    _snapshot_years({year_label: state})
+                if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
+                    print_progress(record, year_label)
+                continue
+
+            scanned += 1
+            progress.update(
+                f"Processing Excel row {record['source_row']} "
+                f"(year={year_label}, CIK={record.get('cik', '')})"
+            )
+            url = str(record.get("filename", "") or "").strip()
+            if not url:
+                result_row = _result_row(
+                    record,
+                    status="Missing document link",
+                    error="filename field is empty",
+                )
+            else:
+                if scanned > 1 and delay:
+                    time.sleep(delay)
+                try:
+                    progress.update(
+                        f"Downloading SEC filing for Excel row {record['source_row']} "
+                        f"(year={year_label})"
+                    )
+                    submission = fetch_filing(
+                        url,
+                        user_agent,
+                        retries=retries,
+                        retry_backoff=retry_backoff,
+                    )
+                    progress.update(
+                        f"Parsing SEC filing for Excel row {record['source_row']} "
+                        f"(year={year_label})"
+                    )
+                    filing_html = extract_def14a_html(submission)
+                    paragraphs = find_policy_paragraphs(filing_html)
+                except (HTTPError, URLError, TimeoutError, OSError, ValueError) as error:
+                    result_row = _result_row(
+                        record,
+                        status="Download or parsing failed",
+                        error=str(error),
+                    )
+                    print(
+                        f"[{record['source_row']}] {record.get('cname', '')}: "
+                        f"error: {error}",
+                        file=sys.stderr,
+                    )
+                else:
+                    if paragraphs:
+                        mentions_found += 1
+                        result_row = _result_row(
+                            record,
+                            paragraphs=paragraphs,
+                            status="Candidate paragraphs found",
+                        )
+                    else:
+                        result_row = _result_row(
+                            record,
+                            status="No related terms found",
+                        )
+
+            state["main_writer"].writerow(
+                {field: result_row.get(field, "") for field in MAIN_OUTPUT_FIELDS}
+            )
+            state["detail_writer"].writerows(_detail_rows(result_row))
+            state["dirty"] = True
+            if result_row["Scan Status"] in COMPLETED_STATUSES:
+                state["processed_rows"].add(primary_key)
+            if scanned % CHECKPOINT_EVERY == 0:
+                progress.update(
+                    f"Flushing recovery progress for {len(year_states)} year(s)"
+                )
+                _flush_year_progress(year_states)
+            if new_year_state:
+                progress.update(f"Saving first workbook snapshot for {year_label}")
+                _snapshot_years({year_label: state})
+            if scanned % XLSX_SNAPSHOT_EVERY == 0:
+                progress.update(
+                    f"Saving XLSX snapshots for {len(year_states)} year(s)"
+                )
+                _snapshot_years(year_states)
+                last_snapshot_scanned = scanned
+            if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
+                print_progress(record, year_label)
+
+        if year_states and last_snapshot_scanned != scanned:
+            progress.update(f"Saving final workbooks for {len(year_states)} year(s)")
+            _snapshot_years(year_states)
+    finally:
+        progress.close()
+        for state in year_states.values():
+            state["main_file"].close()
+            state["detail_file"].close()
+
+    _remove_progress_files(year_states)
+    return scanned, mentions_found
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Download SEC DEF 14A filings and write yearly candidate workbooks."
+    )
+    parser.add_argument("--input", default=WORKBOOK_DEFAULT)
+    parser.add_argument("--output-dir", default=STEP1_OUTPUT_DIR_DEFAULT)
+    parser.add_argument("--start-row", type=int, default=2)
+    parser.add_argument("--end-row", type=int)
+    parser.add_argument("--start-year", type=int)
+    parser.add_argument("--end-year", type=int)
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--delay", type=float, default=0.12)
+    parser.add_argument("--retries", type=int, default=3)
+    parser.add_argument("--retry-backoff", type=float, default=1.0)
+    parser.add_argument(
+        "--user-agent",
+        default=os.environ.get("SEC_USER_AGENT"),
+        help="SEC contact-bearing User-Agent; may also be set with SEC_USER_AGENT",
+    )
+    args = parser.parse_args(argv)
+
+    if not args.user_agent:
+        parser.error("Set SEC_USER_AGENT with your name and contact email.")
+    if args.start_row < 2:
+        parser.error("--start-row must be 2 or greater.")
+    if args.end_row is not None and args.end_row < args.start_row:
+        parser.error("--end-row must be greater than or equal to --start-row.")
+    if args.start_year is not None and not 1 <= args.start_year <= 9999:
+        parser.error("--start-year must be between 1 and 9999.")
+    if args.end_year is not None and not 1 <= args.end_year <= 9999:
+        parser.error("--end-year must be between 1 and 9999.")
+    if (
+        args.start_year is not None
+        and args.end_year is not None
+        and args.start_year > args.end_year
+    ):
+        parser.error("--start-year must be less than or equal to --end-year.")
+    if args.delay < 0:
+        parser.error("--delay must not be negative.")
+    if args.retries < 1:
+        parser.error("--retries must be 1 or greater.")
+    if args.retry_backoff < 0:
+        parser.error("--retry-backoff must be non-negative.")
+    try:
+        validate_user_agent(args.user_agent)
+    except ValueError as error:
+        parser.error(str(error))
+
+    started_at = time.monotonic()
+    try:
+        scanned, mentions_found = scan_workbook(
+            args.input,
+            args.output_dir,
+            args.user_agent,
+            args.start_row,
+            args.end_row,
+            args.delay,
+            resume=args.resume,
+            retries=args.retries,
+            retry_backoff=args.retry_backoff,
+            start_year=args.start_year,
+            end_year=args.end_year,
+        )
+    except (OSError, csv.Error, zipfile.BadZipFile, ET.ParseError, ValueError) as error:
+        print(f"Could not crawl workbook: {error}", file=sys.stderr)
+        return 1
+    print(
+        f"Finished: scanned {scanned} filing(s), "
+        f"{mentions_found} filing(s) had candidate paragraph(s). "
+        f"Elapsed: {time.monotonic() - started_at:.1f}s. "
+        f"Candidate directory: {args.output_dir}"
+    )
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
