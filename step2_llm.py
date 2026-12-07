@@ -52,6 +52,7 @@ from common import (
     _flush_year_progress,
     _year_output_path,
     normalize_for_match,
+    is_non_policy_pledge_noise
 )
 
 def _select_paragraphs_for_llm(
@@ -316,7 +317,14 @@ def analyze_policy_candidates(
     if num_ctx < 1:
         raise ValueError("num_ctx must be greater than zero.")
 
-    selected_paragraphs = _select_paragraphs_for_llm(paragraphs, max_chars)
+    eligible_paragraphs = [
+        paragraph
+        for paragraph in paragraphs
+        if not is_non_policy_pledge_noise(paragraph["paragraph"])
+    ]
+    selected_paragraphs = _select_paragraphs_for_llm(
+        eligible_paragraphs, max_chars
+    )
     numbered_paragraphs = list(enumerate(selected_paragraphs, start=1))
 
     paragraphs_by_policy = {
@@ -561,6 +569,23 @@ def analyze_policy_candidates(
             )
 
         paragraph_lookup = dict(paragraphs_by_policy[policy_key])
+        # --- 新增：排除激勵計畫不可轉讓條款與持股表已質押附註 ---
+        if policy_key == "anti_pledging" and citation_numbers:
+            non_noise_citations = [
+                number
+                for number in citation_numbers
+                if not is_non_policy_pledge_noise(
+                    paragraph_lookup[number]["paragraph"]
+                )
+            ]
+            if not non_noise_citations:
+                policy["prohibition_status"] = 0
+                policy["scope_object_score"] = 0
+                policy["wording_rigor_score"] = 0
+                policy["evidence"] = ""
+                policy["citation_paragraphs"] = ""
+                continue
+            citation_numbers = non_noise_citations
         open_exception_numbers = {
             number
             for number in citation_numbers

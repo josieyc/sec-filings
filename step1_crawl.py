@@ -18,11 +18,14 @@ from config import (
     AWARD_PLEDGE_RESTRICTION_PATTERN,
     BLOCK_TAGS,
     CHECKPOINT_EVERY,
+    CLIMATE_PLEDGE_INITIATIVE_PATTERN,
     COMPLETED_STATUSES,
+    CORPORATE_ASSET_DISPOSITION_PLEDGE_PATTERN,
     DETAIL_OUTPUT_FIELDS,
     IGNORED_TAGS,
     MAIN_OUTPUT_FIELDS,
     POLICY_ACTIVITY_HEADING_PATTERN,
+    POLICY_ACTIVITY_RESTRICTION_SIGNAL,
     POLICY_BODY_VERB_SIGNAL,
     POLICY_SECTION_HEADING_PATTERN,
     POLICY_SIGNAL,
@@ -48,6 +51,7 @@ from common import (
     _year_output_path,
     read_workbook_records,
     validate_user_agent,
+    is_non_policy_pledge_noise
 )
 
 def fetch_filing(
@@ -123,6 +127,10 @@ class _ParagraphParser(HTMLParser):
         self.ignored: list[str] = []
         self.paragraphs: list[str] = []
         self.paragraph_tags: list[str] = []
+        self.table_stack: list[int] = []
+        self.table_headers: dict[int, tuple[list[str], list[int]]] = {}
+        self.table_serial = 0
+        self.wingdings_elements: list[str] = []
         self.excluded_paragraph_text: set[str] = set()
         self.heading_text: set[str] = set()
         self.formatted_heading_text: set[str] = set()
@@ -138,16 +146,55 @@ class _ParagraphParser(HTMLParser):
         return any(frame["tag"] == "tr" for frame in self.frames)
 
     def _emit_frame_text(self, frame: dict[str, Any]) -> None:
-        raw_text = "".join(frame["parts"])
-        text = re.sub(
-            r"\s+",
-            " ",
-            "".join(
-                character
-                for character in raw_text
-                if unicodedata.category(character) != "Cf"
-            ),
-        ).strip()
+        if frame.get("cells") is not None:
+            cells = [
+                self._normalize_text("".join(cell_parts))
+                for cell_parts in frame["cells"]
+            ]
+            cell_spans = frame.get("cell_spans", [1] * len(cells))
+            table_id = frame.get("table_id")
+            is_header = frame.get("is_header", False)
+            if cells and table_id is not None:
+                if is_header or self._is_governance_header(cells):
+                    self.table_headers[table_id] = (cells, cell_spans)
+                else:
+                    headers, header_spans = self.table_headers.get(
+                        table_id, ([], [])
+                    )
+                    if self._is_governance_header(headers):
+                        cells = self._label_governance_cells(
+                            headers, header_spans, cells, cell_spans
+                        )
+                    elif len(cells) == len(headers) and all(headers):
+                        cells = [
+                            f"{header}: {cell}" if cell else f"{header}:"
+                            for header, cell in zip(headers, cells)
+                        ]
+            if (
+                re.search(
+                    r"\bno[- ](?:hedging|pledging)\s+policy\b",
+                    " ".join(cells),
+                    re.I,
+                )
+                and POLICY_BODY_VERB_SIGNAL.search(" ".join(cells))
+            ):
+                cells = [
+                    ""
+                    if cell.strip().casefold() in {"✗", "✕", "×", "x"}
+                    else cell
+                    for cell in cells
+                ]
+            text = " | ".join(cell for cell in cells if cell).strip()
+        else:
+            text = self._normalize_text("".join(frame["parts"]))
+        if (
+            re.search(r"\bno[- ](?:hedging|pledging)\s+policy\b", text, re.I)
+            and POLICY_BODY_VERB_SIGNAL.search(text)
+        ):
+            text = re.sub(r"^\s*[✗✕×]\s*(?:\|\s*)?", "", text)
+        text = self._label_unheaded_permit_heading(text)
+        text = self._separate_joined_policy_sentences(text)
+        text = self._correct_governance_label(text)
         emphasized_text = re.sub(
             r"\s+", " ", "".join(frame["emphasized_parts"])
         ).strip()
@@ -180,9 +227,180 @@ class _ParagraphParser(HTMLParser):
         self.paragraphs.append(text)
         self.paragraph_tags.append(frame["tag"])
 
+    @staticmethod
+    def _normalize_text(raw_text: str) -> str:
+        return re.sub(
+            r"\s+",
+            " ",
+            "".join(
+                character
+                for character in raw_text
+                if unicodedata.category(character) != "Cf"
+            ),
+        ).strip()
+
+    @staticmethod
+    def _is_governance_header(cells: list[str]) -> bool:
+        normalized = [
+            re.sub(r"[:\s]+$", "", re.sub(r"\s+", " ", cell).strip())
+            .replace("’", "'")
+            .casefold()
+            for cell in cells
+        ]
+        normalized = [cell for cell in normalized if cell]
+        return (
+            normalized == ["what we do", "what we don't do"]
+            or normalized == ["what we do", "what we do not do"]
+            or normalized == ["what we don't do", "what we do"]
+            or normalized == ["what we do not do", "what we do"]
+        )
+
+    @staticmethod
+    def _is_icon_cell(cell: str) -> bool:
+        return cell.strip().casefold() in {"✓", "✗", "✕", "×", "þ", "x"}
+
+    @classmethod
+    def _label_governance_cells(
+        cls,
+        headers: list[str],
+        header_spans: list[int],
+        cells: list[str],
+        cell_spans: list[int],
+    ) -> list[str]:
+        labels = [
+            (header, span)
+            for header, span in zip(headers, header_spans)
+            if header
+        ]
+        if sum(header_spans) == sum(cell_spans):
+            header_ranges: list[tuple[str, int, int]] = []
+            column = 0
+            for header, span in zip(headers, header_spans):
+                if header:
+                    header_ranges.append((header, column, column + span))
+                column += span
+
+            labeled_cells = []
+            column = 0
+            for cell, span in zip(cells, cell_spans):
+                end_column = column + span
+                label = next(
+                    (
+                        header
+                        for header, start, end in header_ranges
+                        if max(column, start) < min(end_column, end)
+                    ),
+                    "",
+                )
+                if label and cell and not cls._is_icon_cell(cell):
+                    label = cls._governance_label_for_cell(label, cell)
+                    cell = f"{label.rstrip(': ').strip()}: {cell}"
+                labeled_cells.append(cell)
+                column = end_column
+            return labeled_cells
+
+        data_indexes = [
+            index
+            for index, cell in enumerate(cells)
+            if cell and not cls._is_icon_cell(cell)
+        ]
+        for (header, _), index in zip(labels, data_indexes):
+            label = cls._governance_label_for_cell(header, cells[index])
+            cells[index] = f"{label.rstrip(': ').strip()}: {cells[index]}"
+        return cells
+
+    @staticmethod
+    def _governance_label_for_cell(header: str, cell: str) -> str:
+        normalized_header = header.rstrip(": ").strip().casefold()
+        if normalized_header == "what we don't do" or normalized_header == "what we do not do":
+            if re.match(
+                r"^(?:prohibition\s+on|we\s+prohibit|"
+                r"(?:the\s+)?(?:company|policy)\s+prohibit)",
+                cell.strip(),
+                re.I,
+            ):
+                return "What We Do"
+        if normalized_header == "what we do" and re.match(
+            r"^(?:allow|permit)\b.*\b(?:hedg\w*|pledg\w*)\b",
+            cell.strip(),
+            re.I,
+        ):
+            return "What We Don't Do"
+        return header.rstrip(": ").strip()
+
+    @staticmethod
+    def _label_unheaded_permit_heading(text: str) -> str:
+        if (
+            re.match(
+                r"^permit\s+(?:directors?|officers?|executives?|"
+                r"hedging\s+transactions?|short\s+sales?)\b",
+                text,
+                re.I,
+            )
+            and re.search(r"\b(?:hedg\w*|pledg\w*)\b", text, re.I)
+            and not re.match(r"^what\s+we\s+don't\s+do\b", text, re.I)
+        ):
+            return f"What We Don't Do: {text}"
+        return text
+
+    @staticmethod
+    def _separate_joined_policy_sentences(text: str) -> str:
+        return re.sub(
+            r"\b(stock|shares?|securities)\s+(?="
+            r"(?:we|the\s+company|our\s+policy)\s+"
+            r"(?:(?:expressly|specifically)\s+)?"
+            r"(?:prohibit|forbid|ban)\b)",
+            r"\1; ",
+            text,
+            flags=re.I,
+        )
+
+    @staticmethod
+    def _correct_governance_label(text: str) -> str:
+        prefix = re.match(r"^What We Don't Do:\s*", text, re.I)
+        if prefix and re.match(
+            r"(?:prohibition\s+on|we\s+prohibit|"
+            r"(?:the\s+)?(?:company|policy)\s+prohibit)",
+            text[prefix.end() :],
+            re.I,
+        ):
+            return "What We Do: " + text[prefix.end() :]
+        prefix = re.match(r"^What We Do:\s*", text, re.I)
+        if prefix and re.match(
+            r"(?:allow|permit)\b.*\b(?:hedg\w*|pledg\w*)\b",
+            text[prefix.end() :],
+            re.I,
+        ):
+            return "What We Don't Do: " + text[prefix.end() :]
+        return text
+
+    def _append_text(self, frame: dict[str, Any], text: str) -> None:
+        cells = frame.get("cells")
+        current_cell = frame.get("current_cell")
+        if cells is not None and current_cell is not None:
+            cells[current_cell].append(text)
+        else:
+            frame["parts"].append(text)
+
+    def _append_cell_boundary(self, frame: dict[str, Any]) -> None:
+        cells = frame.get("cells")
+        current_cell = frame.get("current_cell")
+        if cells is None or current_cell is None:
+            return
+        parts = cells[current_cell]
+        current_text = "".join(parts).rstrip()
+        if not current_text:
+            return
+        parts.append(
+            " "
+            if current_text.endswith((".", "!", "?", ";", ":"))
+            else "; "
+        )
+
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = dict(attrs)
         style = (attributes.get("style") or "").casefold().replace(" ", "")
+        font_face = (attributes.get("face") or "").casefold()
         hidden = (
             "hidden" in attributes
             or (attributes.get("aria-hidden") or "").casefold() == "true"
@@ -197,21 +415,53 @@ class _ParagraphParser(HTMLParser):
             if tag not in VOID_TAGS:
                 self.ignored.append(tag)
             return
+        if "wingdings" in font_face or "wingdings" in style:
+            self.wingdings_elements.append(tag)
+        if tag == "table":
+            self.table_serial += 1
+            self.table_stack.append(self.table_serial)
         if tag in {"b", "strong"}:
             self.bold_depth += 1
         if tag in BLOCK_TAGS:
             if self._inside_table_row() and tag != "tr":
-                self.frames[-1]["parts"].append(" ")
+                if tag in {"p", "div", "li", "pre", "blockquote", "section", "article"}:
+                    self._append_cell_boundary(self.frames[-1])
+                else:
+                    self._append_text(self.frames[-1], " ")
                 return
             if self.frames:
                 self._emit_frame_text(self.frames[-1])
-            self.frames.append(
-                {"tag": tag, "parts": [], "emphasized_parts": []}
-            )
+            frame: dict[str, Any] = {
+                "tag": tag,
+                "parts": [],
+                "emphasized_parts": [],
+            }
+            if tag == "tr":
+                frame.update(
+                    {
+                        "cells": [],
+                        "current_cell": None,
+                        "cell_spans": [],
+                        "table_id": self.table_stack[-1] if self.table_stack else None,
+                        "is_header": False,
+                    }
+                )
+            self.frames.append(frame)
         elif tag in {"td", "th"} and self._inside_table_row():
-            self.frames[-1]["parts"].append(" ")
+            row = self.frames[-1]
+            row["cells"].append([])
+            row["current_cell"] = len(row["cells"]) - 1
+            colspan = (attributes.get("colspan") or "").strip()
+            row["cell_spans"].append(
+                int(colspan) if re.fullmatch(r"[1-9]\d*", colspan) else 1
+            )
+            if tag == "th":
+                row["is_header"] = True
         elif tag == "br" and self.frames:
-            self.frames[-1]["parts"].append(" ")
+            if self._inside_table_row():
+                self._append_cell_boundary(self.frames[-1])
+            else:
+                self._append_text(self.frames[-1], " ")
 
     def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         self.handle_starttag(tag, attrs)
@@ -224,13 +474,18 @@ class _ParagraphParser(HTMLParser):
                     del self.ignored[index:]
                     break
             return
+        if tag in self.wingdings_elements:
+            for index in range(len(self.wingdings_elements) - 1, -1, -1):
+                if self.wingdings_elements[index] == tag:
+                    del self.wingdings_elements[index]
+                    break
         if tag in {"b", "strong"}:
             self.bold_depth = max(0, self.bold_depth - 1)
         if tag in BLOCK_TAGS and tag != "tr" and self._inside_table_row():
-            self.frames[-1]["parts"].append(" ")
+            self._append_text(self.frames[-1], " ")
             return
         if tag in {"td", "th"} and self._inside_table_row():
-            self.frames[-1]["parts"].append(" ")
+            self.frames[-1]["current_cell"] = None
             return
         for index in range(len(self.frames) - 1, -1, -1):
             if self.frames[index]["tag"] == tag:
@@ -238,10 +493,14 @@ class _ParagraphParser(HTMLParser):
                     frame = self.frames.pop()
                     self._emit_frame_text(frame)
                 return
+        if tag == "table" and self.table_stack:
+            self.table_stack.pop()
 
     def handle_data(self, data: str) -> None:
         if self.frames and not self.ignored:
-            self.frames[-1]["parts"].append(data)
+            if self.wingdings_elements:
+                data = data.translate(str.maketrans({"ü": "✓", "û": "✗"}))
+            self._append_text(self.frames[-1], data)
             if self.bold_depth:
                 self.frames[-1]["emphasized_parts"].append(data)
 
@@ -252,6 +511,8 @@ class _ParagraphParser(HTMLParser):
             self._emit_frame_text(frame)
 
 def _is_non_policy_pledge_paragraph(text: str) -> bool:
+    if is_non_policy_pledge_noise(text):
+        return True
     if TERM_PATTERNS["anti-hedging related term"].search(text):
         return False
     pledge_sentences = [
@@ -262,27 +523,110 @@ def _is_non_policy_pledge_paragraph(text: str) -> bool:
     return bool(pledge_sentences) and all(
         SHARE_PLEDGE_DISCLOSURE_PATTERN.search(sentence)
         or AWARD_PLEDGE_RESTRICTION_PATTERN.search(sentence)
+        or CLIMATE_PLEDGE_INITIATIVE_PATTERN.search(sentence)
+        or CORPORATE_ASSET_DISPOSITION_PLEDGE_PATTERN.search(sentence)
         for sentence in pledge_sentences
     )
 
 def _is_page_furniture(text: str) -> bool:
-    return (
-        text.casefold() == "table of contents"
-        or re.fullmatch(r"\d{1,4}", text) is not None
+    normalized_text = text.strip()
+    if (
+        normalized_text.casefold() == "table of contents"
+        or re.fullmatch(r"\d{1,4}", normalized_text) is not None
+        or re.fullmatch(r"[-\u2013\u2014]\s*\d{1,4}\s*[-\u2013\u2014]", normalized_text)
+    ):
+        return True
+
+    page_number_match = re.search(r"(?<!\d)\d{1,3}\s*$", normalized_text)
+    if len(normalized_text) <= 80 and page_number_match:
+        page_header = normalized_text[: page_number_match.start()].rstrip(" |-–—")
+        if page_header and not page_header.endswith((".", "!", "?", ";", ":")):
+            return True
+
+    has_proxy_statement = re.search(
+        r"\bproxy\s+statement\b", normalized_text, re.I
     )
+    has_page_number = re.search(
+        r"(?:^|[\s|])(?:[-\u2013\u2014]\s*)?\d{1,3}"
+        r"(?:\s*[-\u2013\u2014])?(?=$|[\s|])",
+        normalized_text,
+    )
+    if len(normalized_text) <= 180 and has_proxy_statement and has_page_number:
+        return True
+
+    if (
+        not normalized_text
+        or len(normalized_text) > 100
+        or len(normalized_text.split()) > 10
+        or re.search(
+            r"\b(?:policy|hedg\w*|pledg\w*|compensation|committee|board|"
+            r"director|officer|proposal|shareholder|governance|plan|"
+            r"table|contents|item|appendix|annual|meeting|report|statement|"
+            r"matters?|information|recommendation|transaction|securities|"
+            r"stock|shares|trading|insider|rights|benefits|financial|business)\b",
+            normalized_text,
+            re.I,
+        )
+    ):
+        return False
+
+    company_name_shape = re.fullmatch(
+        r"[A-Z0-9][A-Z0-9 &.,'’()/\-]*", normalized_text
+    )
+    corporate_suffix = re.search(
+        r"\b(?:incorporated|inc|corporation|corp|co|limited|ltd|"
+        r"llc|plc|holdings?)\.?\s*$",
+        normalized_text,
+        re.I,
+    )
+    return bool(company_name_shape or corporate_suffix)
+
+def _paragraph_fragments_continue(
+    previous_text: str,
+    text: str,
+    *,
+    table_row_boundary: bool = False,
+) -> bool:
+    first_character = text.lstrip()[:1]
+    previous_text_ends_incomplete = re.search(
+        r"\b(?:with|requiring|of|to|for|by|the|these|this|those|as|and|or|"
+        r"but|including|which|that|whose)$",
+        previous_text.rstrip(),
+        re.I,
+    )
+    if table_row_boundary:
+        return (
+            first_character.isalpha()
+            and previous_text_ends_incomplete is not None
+            and not previous_text.rstrip().endswith((".", "!", "?", ";"))
+        )
+    return (
+        first_character.isalpha()
+        and (first_character.islower() or previous_text_ends_incomplete is not None)
+        and not previous_text.rstrip().endswith((".", "!", "?", ";"))
+    )
+
 
 def _merge_continued_paragraphs(parser: _ParagraphParser) -> list[tuple[str, str]]:
     merged: list[tuple[str, str]] = []
-    structural_tags = {"tr", "dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6"}
+    structural_tags = {"dt", "dd", "h1", "h2", "h3", "h4", "h5", "h6"}
 
     def is_boundary(text: str, tag: str) -> bool:
-        return (
+        if (
             tag.casefold() in structural_tags
             or text in parser.heading_text
-            or text in parser.formatted_heading_text
             or text in parser.excluded_paragraph_text
             or POLICY_ACTIVITY_HEADING_PATTERN.fullmatch(text.strip()) is not None
-        )
+        ):
+            return True
+        if text in parser.formatted_heading_text:
+            if POLICY_BODY_VERB_SIGNAL.search(text):
+                return False
+            return (
+                not text[:1].islower()
+                and len(text.split()) > 1
+            )
+        return False
 
     for text, tag in zip(parser.paragraphs, parser.paragraph_tags):
         if _is_page_furniture(text):
@@ -296,11 +640,14 @@ def _merge_continued_paragraphs(parser: _ParagraphParser) -> list[tuple[str, str
             previous_index -= 1
         if previous_index >= 0:
             previous_text, previous_tag = merged[previous_index]
-            first_character = text.lstrip()[:1]
             can_join = (
-                first_character.isalpha()
-                and first_character.islower()
-                and not previous_text.rstrip().endswith((".", "!", "?", ";"))
+                _paragraph_fragments_continue(
+                    previous_text,
+                    text,
+                    table_row_boundary=(
+                        previous_tag.casefold() == "tr" or tag.casefold() == "tr"
+                    ),
+                )
                 and not is_boundary(previous_text, previous_tag)
                 and not is_boundary(text, tag)
             )
@@ -318,12 +665,42 @@ def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
     parser.close()
 
     seen: set[str] = set()
-    paragraphs: list[dict[str, str]] = []
+    paragraph_candidates: list[tuple[int, str, dict[str, str]]] = []
 
     active_policy_categories: list[str] = []
-    for text, tag in _merge_continued_paragraphs(parser):
+    for source_index, (text, tag) in enumerate(
+        _merge_continued_paragraphs(parser)
+    ):
+        has_both_policy_terms = all(
+            TERM_PATTERNS[category].search(text)
+            for category in (
+                "anti-pledging related term",
+                "anti-hedging related term",
+            )
+        )
+        is_unheaded_permit_entry = re.match(
+            r"^(?:(?:what we do|what we don't do):\s*)?(?:allow|permit)\b",
+            text,
+            re.I,
+        )
+        is_policy_topic_heading = (
+            has_both_policy_terms
+            and POLICY_BODY_VERB_SIGNAL.search(text) is None
+            and is_unheaded_permit_entry is None
+            and (
+                re.fullmatch(r"h[1-6]", tag, re.I) is not None
+                or text in parser.formatted_heading_text
+                or (
+                    tag.casefold() != "tr" and len(text) <= 120
+                    and not text.endswith((".", "!", "?", ";", ":"))
+                )
+            )
+        )
         is_pure_policy_heading = (
-            POLICY_SECTION_HEADING_PATTERN.search(text) is not None
+            (
+                POLICY_SECTION_HEADING_PATTERN.search(text) is not None
+                or is_policy_topic_heading
+            )
             and (
                 text in parser.heading_text or text in parser.formatted_heading_text
                 or (
@@ -352,6 +729,12 @@ def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
         if _is_page_furniture(text):
             active_policy_categories = []
             continue
+        if (
+            len(text) <= 120
+            and POLICY_BODY_VERB_SIGNAL.search(text) is None
+            and not any(pattern.search(text) for pattern in TERM_PATTERNS.values())
+        ):
+            active_policy_categories = []
         if text in parser.formatted_heading_text:
             active_policy_categories = []
 
@@ -382,19 +765,66 @@ def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
             continue
 
         seen.add(text)
-        if POLICY_SIGNAL.search(text):
+        if (
+            POLICY_SIGNAL.search(text)
+            or POLICY_ACTIVITY_RESTRICTION_SIGNAL.search(text)
+        ):
             signal = "Possible policy or restriction; manual review required"
         elif is_policy_section_context and not has_term_match:
             signal = "Policy-section context; manual review required"
         else:
             signal = "Term match only; manual review required"
-        paragraphs.append(
-            {
-                "categories": "；".join(categories),
-                "policy_signal": signal,
-                "paragraph": text,
-            }
+        paragraph_candidates.append(
+            (
+                source_index,
+                tag,
+                {
+                    "categories": "；".join(categories),
+                    "policy_signal": signal,
+                    "paragraph": text,
+                },
+            )
         )
+
+    paragraphs: list[dict[str, str]] = []
+    previous_source_index: int | None = None
+    previous_tag = ""
+    for source_index, tag, candidate in paragraph_candidates:
+        table_row_boundary = (
+            previous_tag.casefold() == "tr" or tag.casefold() == "tr"
+        )
+        if (
+            paragraphs
+            and previous_source_index == source_index - 1
+            and _paragraph_fragments_continue(
+                paragraphs[-1]["paragraph"],
+                candidate["paragraph"],
+                table_row_boundary=table_row_boundary,
+            )
+        ):
+            previous = paragraphs[-1]
+            previous["paragraph"] = (
+                f'{previous["paragraph"]} {candidate["paragraph"]}'
+            )
+            previous["categories"] = "；".join(
+                dict.fromkeys(
+                    previous["categories"].split("；")
+                    + candidate["categories"].split("；")
+                )
+            )
+            if (
+                POLICY_SIGNAL.search(previous["paragraph"])
+                or POLICY_ACTIVITY_RESTRICTION_SIGNAL.search(
+                    previous["paragraph"]
+                )
+            ):
+                previous["policy_signal"] = (
+                    "Possible policy or restriction; manual review required"
+                )
+        else:
+            paragraphs.append(candidate)
+        previous_source_index = source_index
+        previous_tag = tag
 
     # 將含政策限制訊號的段落排在前面，優先保留較相關的候選內容。
     paragraphs.sort(

@@ -152,15 +152,15 @@ Return ONLY a single valid, minified JSON object matching this exact schema—no
 TERM_PATTERNS = {
     "anti-pledging related term": re.compile(
         r"\b(?:pledg\w*|anti[- ]?pledg\w*|margin\s+accounts?|"
-        r"margin\s+loans?|collateral\w*|hypothecat\w*|"
+        r"margin\s+loans?|collateral\w*|"
         r"security\s+for\s+(?:a\s+)?loans?)\b",
         re.I,
     ),
     "anti-hedging related term": re.compile(
         r"\b(?:hedg\w*|anti[- ]?hedg\w*|short[- ]?sal\w*|"
-        r"short[- ]?selling|derivative\s+(?:securit\w*|transactions?|instruments?)|"
-        r"put\s+or\s+call|puts?\s+and\s+calls?|put\s+options?|"
-        r"call\s+options?|zero[- ]?cost\s+collars?|collars?|"
+        r"puts?\s*(?:,|and|or)\s*calls?|put\s+options?|"
+        r"call\s+options?|zero[- ]?cost\s+collars?|(?<!white\s)collars?|"
+        r"sell(?:ing)?\s+(?:\w+\s+){0,3}(?:securities|stock|shares)\s+short|"
         r"equity\s+swaps?|prepaid\s+variable\s+forwards?|"
         r"exchange\s+funds?|monetization\s+transactions?)\b",
         re.I,
@@ -169,18 +169,37 @@ TERM_PATTERNS = {
 
 # 2. 修正 ban\w* 誤抓 bank 的問題，並補齊「未採行政策」句型
 POLICY_SIGNAL = re.compile(
-    r"\b(?:polic(?:y|ies)|prohibit\w*|ban(?:s|ned|ning)?|restrict\w*|"
+    r"\b(?:polic(?:y|ies)|prohibit\w*|forbid\w*|ban(?:s|ned|ning)?|"
+    r"restrict\w*|discourag\w*|"
     r"may\s+not|must\s+not|shall\s+not|not\s+permitted|not\s+allowed|"
+    r"do(?:es)?\s+not\s+(?:allow|permit)|"
     r"against\s+(?:hedg\w*|pledg\w*))\b",
     re.I,
 )
 
 POLICY_BODY_VERB_SIGNAL = re.compile(
-    r"\b(?:prohibit\w*|ban(?:s|ned|ning)?|restrict\w*|"
+    r"\b(?:prohibit\w*|forbid\w*|ban(?:s|ned|ning)?|restrict\w*|"
     r"may\s+not|must\s+not|shall\s+not|not\s+permitted|not\s+allowed|"
     r"(?:has|have)\s+(?:not\s+)?adopted|"
-    r"do(?:es)?\s+not\s+(?:permit|allow|have|maintain|prohibit)|"
+    r"do(?:es)?\s+not\s+(?:allow|permit|have|maintain|prohibit)|"
     r"(?:strongly\s+)?discourag\w*)\b",
+    re.I,
+)
+POLICY_ACTIVITY_RESTRICTION_SIGNAL = re.compile(
+    r"\b(?:insider\s+trading\s+polic(?:y|ies)|"
+    r"stock\s+ownership\s+guidelines?|equity\s+ownership\s+guidelines?)\b"
+    r".{0,180}\b(?:prohibit\w*|forbid\w*|ban(?:s|ned|ning)?|"
+    r"discourag\w*|do(?:es)?\s+not\s+allow)\b"
+    r".{0,180}\b(?:pledg\w*|hedg\w*)\b",
+    re.I,
+)
+CLIMATE_PLEDGE_INITIATIVE_PATTERN = re.compile(
+    r"\b(?:act\s+on\s+)?climate\s+pledge\b",
+    re.I,
+)
+CORPORATE_ASSET_DISPOSITION_PLEDGE_PATTERN = re.compile(
+    r"\b(?:any\s+)?(?:sale|lease|transfer|exchange|mortgage)\b"
+    r".{0,180}\bpledge\w*\b.{0,120}\bother\s+disposition\b",
     re.I,
 )
 POLICY_EXCEPTION_SIGNAL = re.compile(
@@ -230,7 +249,9 @@ BROAD_COVERED_PERSONS_SIGNAL = re.compile(
 )
 
 POLICY_SECTION_HEADING_PATTERN = re.compile(
-    r"\b(?:anti[- ]?hedging|anti[- ]?pledging)\b.{0,80}\bpolic(?:y|ies)\b",
+    r"(?:\b(?:anti[- ]?)?(?:hedging|pledging)\b.{0,80}\bpolic(?:y|ies)\b|"
+    r"\bpolicy\s+on\s+(?:anti[- ]?)?(?:hedging|pledging)\b|"
+    r"\bprohibition\s+on\s+(?:anti[- ]?)?(?:hedging|pledging)\b)",
     re.I,
 )
 
@@ -253,13 +274,62 @@ AWARD_PLEDGE_RESTRICTION_PATTERN = re.compile(
     r"equity\s+(?:incentive\s+)?plans?|awards?|grants?|"
     r"restricted\s+stock\s+units?|rsus?)\b"
     r".{0,160}\b(?:sell\w*|sold|assign\w*|pledge\w*|alienat\w*|"
-    r"hypothecat\w*|transfer\w*|encumber\w*)\b|"
+    r"transfer\w*|encumber\w*)\b|"
     r"\b(?:grantees?|participants?)\b.{0,160}"
-    r"\b(?:assign\w*|pledge\w*|alienat\w*|hypothecat\w*|"
-    r"transfer\w*|encumber\w*)\b)",
+    r"\b(?:assign\w*|pledge\w*|alienat\w*|transfer\w*|encumber\w*)\b|"
+    r"\b(?:no\s+right\s+)?under\s+the\s+plan\b)",
     re.I,
 )
+# 1. 激勵計畫不可轉讓條款（擋 8947、9892）
+EQUITY_AWARD_NONTRANSFER_RE = re.compile(
+    r"(?:"
+    r"\b(?:restricted\s+(?:stock|share)\s+units?|rsus?|options?|awards?|rights\s+to\s+an\s+award|"
+    r"performance\s+(?:shares|units))\b[^.]{0,160}\b(?:may|shall|can)\s+not\s+be\s+"
+    r"(?:sold|assigned|transferred|alienated|attached|encumbered|mortgaged|hypothecated|pledged)"
+    r"|"
+    r"\b(?:other(?:wise)?\s+than\s+by\s+will|laws?\s+of\s+descent\s+and\s+distribution|"
+    r"qualified\s+domestic\s+relations\s+order)\b"
+    r")",
+    re.IGNORECASE,
+)
 
+# 2. 持股表附註「正面揭露已質押股數」（擋 9389）
+POSITIVE_PLEDGE_FOOTNOTE_RE = re.compile(
+    r"(?:"
+    r"\b[\d,]+\s+(?:common\s+)?shares(?:\s+of\s+common\s+stock)?\s+"
+    r"(?:have\s+been|are|were)\s+pledged(?:\s+as\s+(?:security|collateral))?"
+    r"|"
+    r"\b(?:includes?|represents?)\s+[\d,]+\s+shares[^.]{0,80}\bpledged\b"
+    r")",
+    re.IGNORECASE,
+)
+
+# 保護閥：段落同時明確提到公司層級政策詞彙時，才不強制排除
+POLICY_SIGNAL_RE = re.compile(
+    r"\b(?:policy|policies|prohibit(?:s|ed|ing)?|forbid(?:s|den)?|not\s+permitted|"
+    r"pre-?approval|prior\s+approval|discourage(?:s|d)?|anti-?pledg|insider\s+trading)\b",
+    re.IGNORECASE,
+)
+NON_POLICY_INVESTMENT_BACKGROUND_RE = re.compile(
+    r"\b(?:hedge\s+funds?|investment\s+(?:funds?|management|bank(?:ing)?|"
+    r"firms?|background|experience)|portfolio\s+(?:managers?|management)|"
+    r"private\s+equity|venture\s+capital)\b",
+    re.IGNORECASE,
+)
+CHARITABLE_GIVING_NOISE_RE = re.compile(
+    r"\b(?:charit\w*|philanthrop\w*)\b.{0,180}"
+    r"\b(?:pledge\w*|contribut\w*|donat\w*|gift\w*)\b|"
+    r"\b(?:pledge\w*|contribut\w*|donat\w*|gift\w*)\b.{0,180}"
+    r"\b(?:charit\w*|philanthrop\w*)\b",
+    re.IGNORECASE,
+)
+UNIVERSITY_GIVING_NOISE_RE = re.compile(
+    r"\b(?:universit\w*|colleges?)\b.{0,180}"
+    r"\b(?:partnership|contribut\w*|donat\w*|gift\w*|pledge\w*)\b|"
+    r"\b(?:partnership|contribut\w*|donat\w*|gift\w*|pledge\w*)\b.{0,180}"
+    r"\b(?:universit\w*|colleges?)\b",
+    re.IGNORECASE,
+)
 BLOCK_TAGS = {
     "blockquote",
     "caption",

@@ -26,6 +26,15 @@ from config import (
     NO_POLICY_TEXT_VALUE,
     POLICY_OUTPUT_LABELS,
     PROGRESS_HEARTBEAT_SECONDS,
+    EQUITY_AWARD_NONTRANSFER_RE,
+    POSITIVE_PLEDGE_FOOTNOTE_RE,
+    POLICY_SIGNAL_RE,
+    POLICY_SIGNAL,
+    POLICY_BODY_VERB_SIGNAL,
+    POLICY_ACTIVITY_RESTRICTION_SIGNAL,
+    NON_POLICY_INVESTMENT_BACKGROUND_RE,
+    CHARITABLE_GIVING_NOISE_RE,
+    UNIVERSITY_GIVING_NOISE_RE,
 )
 
 class _ProgressReporter:
@@ -154,7 +163,7 @@ def read_workbook_records(
                         for column, value in values.items()
                         if column in headers
                     }
-                    if record:
+                    if any(value.strip() for value in record.values()):
                         record["source_row"] = row_number
                         yield record
 
@@ -499,6 +508,14 @@ def _write_year_workbook(
             main_frame.to_excel(writer, sheet_name="Main Analysis Table", index=False)
             detail_frame.to_excel(writer, sheet_name="Raw Paragraph Detail", index=False)
             main_sheet = writer.sheets["Main Analysis Table"]
+            detail_sheet = writer.sheets["Raw Paragraph Detail"]
+            for sheet, fields in (
+                (main_sheet, MAIN_OUTPUT_FIELDS),
+                (detail_sheet, DETAIL_OUTPUT_FIELDS),
+            ):
+                key_column = fields.index("PRIMARY KEY") + 1
+                key_letter = sheet.cell(row=1, column=key_column).column_letter
+                sheet.column_dimensions[key_letter].hidden = True
             link_column = MAIN_OUTPUT_FIELDS.index("Filing Link") + 1
             for row_number in range(2, len(main_frame) + 2):
                 cell = main_sheet.cell(row=row_number, column=link_column)
@@ -529,3 +546,29 @@ def _snapshot_years(year_states: dict[str, dict[str, Any]]) -> None:
             state["detail_progress_path"],
         )
         state["dirty"] = False
+
+def is_non_policy_pledge_noise(text: str) -> bool:
+    has_policy_restriction = bool(
+        POLICY_ACTIVITY_RESTRICTION_SIGNAL.search(text)
+        or (
+            POLICY_SIGNAL.search(text)
+            and POLICY_BODY_VERB_SIGNAL.search(text)
+        )
+    )
+    # 獎勵計畫不可轉讓條款：除非同段明確提到公司政策/內線交易政策，否則直接排除
+    if EQUITY_AWARD_NONTRANSFER_RE.search(text) and not re.search(
+        r"\b(?:insider\s+trading\s+policy|anti-?pledging\s+policy|hedging\s+policy)\b",
+        text,
+        re.IGNORECASE,
+    ):
+        return True
+    # 純揭露已質押股數：只要沒有任何政策規範詞，直接排除
+    if POSITIVE_PLEDGE_FOOTNOTE_RE.search(text) and not POLICY_SIGNAL_RE.search(text):
+        return True
+    if (
+        NON_POLICY_INVESTMENT_BACKGROUND_RE.search(text)
+        or CHARITABLE_GIVING_NOISE_RE.search(text)
+        or UNIVERSITY_GIVING_NOISE_RE.search(text)
+    ) and not has_policy_restriction:
+        return True
+    return False
