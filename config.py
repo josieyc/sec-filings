@@ -159,7 +159,8 @@ TERM_PATTERNS = {
     "anti-hedging related term": re.compile(
         r"\b(?:hedg\w*|anti[- ]?hedg\w*|short[- ]?sal\w*|"
         r"puts?\s*(?:,|and|or)\s*calls?|put\s+options?|"
-        r"call\s+options?|zero[- ]?cost\s+collars?|(?<!white\s)collars?|"
+        r"call\s+options?|(?:put|call)[\"'“”‘’]?\s+options?|"
+        r"zero[- ]?cost\s+collars?|(?<!white[\s-])collars?|"
         r"sell(?:ing)?\s+(?:\w+\s+){0,3}(?:securities|stock|shares)\s+short|"
         r"equity\s+swaps?|prepaid\s+variable\s+forwards?|"
         r"exchange\s+funds?|monetization\s+transactions?)\b",
@@ -265,7 +266,66 @@ SHARE_PLEDGE_DISCLOSURE_PATTERN = re.compile(
     r"(?:\b(?:none|no)\b.{0,120}\b(?:director|officer|executive|insider)\w*\b"
     r".{0,100}\b(?:has|have|had)\s+pledged\b.{0,80}\b(?:shares?|stock)\b|"
     r"\b(?:none|no)\b.{0,160}\b(?:shares?|stock)\b.{0,120}"
-    r"\b(?:is|are|was|were)\s+pledged\b)",
+    r"\b(?:is|are|was|were|has\s+been|have\s+been)\s+pledged\b)",
+    re.I,
+)
+
+CHANGE_CONTROL_PLEDGE_DISCLOSURE_PATTERN = re.compile(
+    r"\bnot\s+aware\s+of\s+any\s+arrangements?\b.{0,250}\bpledge\w*\b"
+    r".{0,300}\bchange\s+in\s+control\b",
+    re.I,
+)
+
+NON_POLICY_CORPORATE_HEDGING_PATTERN = re.compile(
+    r"\bfinancial\s+hedging\s+programs?\b|"
+    r"\bfinance\s+committee\b.{0,600}\b(?:hedg\w*|derivatives?)\b|"
+    r"\b(?:interest[- ]?rate|commodit\w*|currency|foreign[- ]exchange)\b"
+    r".{0,120}\bhedg\w*\b|"
+    r"\bhedg\w*\b.{0,120}\b(?:interest[- ]?rate|commodit\w*|currenc\w*|"
+    r"foreign[- ]exchange|financial\s+risk)\b|"
+    r"\b(?:ASC\s*815|accounting\s+standards\s+codification\s+815)\b"
+    r".{0,160}\b(?:derivatives?\s+and\s+hedging|hedg\w*)\b|"
+    r"\bderivatives?\s+and\s+hedging\b.{0,160}\b(?:ASC\s*815|"
+    r"accounting\s+standards\s+codification\s+815|warrants?)\b",
+    re.I,
+)
+
+STOCKHOLDER_ADVANCE_NOTICE_NOISE_PATTERN = re.compile(
+    r"\bstockholder\s+giving\s+(?:the\s+)?notice\b.{0,6000}"
+    r"\b(?:hedg\w*|derivatives?)\b|"
+    r"\b(?:requirements?\s+for\s+)?(?:stockholders?|shareholders?)\s+"
+    r"proposals?\b.{0,6000}\b(?:hedg\w*|derivatives?)\b|"
+    r"\bownership\s+interests?\s+of\s+(?:such\s+)?"
+    r"(?:stockholders?|shareholders?)\b.{0,300}"
+    r"\b(?:derivatives?|hedged\s+positions?|hedges?)\b|"
+    r"\bownership\s+or\s+voting\s+interests?\b.{0,200}"
+    r"\b(?:derivatives?|hedges?)\b",
+    re.I,
+)
+
+NON_POLICY_BUSINESS_COLLATERAL_PATTERN = re.compile(
+    r"\baccounts?\s+receivable\b.{0,180}\bcollateral\b|"
+    r"\bcollateral\b.{0,180}\baccounts?\s+receivable\b|"
+    r"\bsecurity\s+agreement\b.{0,240}\b(?:patents?|intellectual\s+property)\b|"
+    r"\b(?:patents?|intellectual\s+property)\b.{0,240}"
+    r"\b(?:serve|serves|serving)\b.{0,120}\bcollateral\b|"
+    r"\b(?:preferred\s+stock|redemption\s+payments?)\b.{0,400}"
+    r"\bsecured\b.{0,160}\bcollateral\b",
+    re.I,
+)
+
+EQUITY_PLAN_PLEDGE_NOISE_PATTERN = re.compile(
+    r"\b(?:recipient|participant)\b.{0,120}\bmay\s+not\b.{0,100}"
+    r"\b(?:sell|transfer)\b.{0,80}\bpledge\b.{0,120}"
+    r"\brestricted\s+stock\b|"
+    r"\b(?:shares?\s+of\s+)?restricted\s+stock\b.{0,120}"
+    r"\b(?:may|shall)\s+not\s+be\s+(?:sold|transferred)\b.{0,80}"
+    r"\bpledged\b|"
+    r"\b(?:shares?|stock)\b.{0,150}\bpurchased\s+(?:upon|on)\s+exercise\b"
+    r".{0,250}\bpledge\w*\b.{0,100}\b(?:collateral|loan)\b|"
+    r"\b(?:restricted\s+share\s+units?|rsus?)\b.{0,120}\bbookkeeping\b"
+    r".{0,800}\b(?:obligation|liability)\b.{0,250}"
+    r"\b(?:secured|security)\b.{0,100}\bpledge\b",
     re.I,
 )
 
@@ -300,6 +360,9 @@ POSITIVE_PLEDGE_FOOTNOTE_RE = re.compile(
     r"(?:have\s+been|are|were)\s+pledged(?:\s+as\s+(?:security|collateral))?"
     r"|"
     r"\b(?:includes?|represents?)\s+[\d,]+\s+shares[^.]{0,80}\bpledged\b"
+    r"|"
+    r"\b(?:includes?|represents?)\b.{0,120}\b(?:following\s+)?(?:total\s+)?"
+    r"(?:amount|number)\s+of\s+(?:common\s+)?shares?\b.{0,80}\bpledged\b"
     r")",
     re.IGNORECASE,
 )

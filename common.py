@@ -27,7 +27,12 @@ from config import (
     POLICY_OUTPUT_LABELS,
     PROGRESS_HEARTBEAT_SECONDS,
     EQUITY_AWARD_NONTRANSFER_RE,
+    EQUITY_PLAN_PLEDGE_NOISE_PATTERN,
     POSITIVE_PLEDGE_FOOTNOTE_RE,
+    CHANGE_CONTROL_PLEDGE_DISCLOSURE_PATTERN,
+    NON_POLICY_BUSINESS_COLLATERAL_PATTERN,
+    NON_POLICY_CORPORATE_HEDGING_PATTERN,
+    STOCKHOLDER_ADVANCE_NOTICE_NOISE_PATTERN,
     POLICY_SIGNAL_RE,
     POLICY_SIGNAL,
     POLICY_BODY_VERB_SIGNAL,
@@ -555,15 +560,33 @@ def is_non_policy_pledge_noise(text: str) -> bool:
             and POLICY_BODY_VERB_SIGNAL.search(text)
         )
     )
-    # 獎勵計畫不可轉讓條款：除非同段明確提到公司政策/內線交易政策，否則直接排除
-    if EQUITY_AWARD_NONTRANSFER_RE.search(text) and not re.search(
+    # 獎勵計畫條款通常不是公司級政策；明確的政策或持股指引禁令除外
+    company_policy_context = re.search(
         r"\b(?:insider\s+trading\s+policy|anti-?pledging\s+policy|hedging\s+policy)\b",
         text,
         re.IGNORECASE,
-    ):
+    ) or re.search(
+        r"\b(?:stock|equity)\s+ownership\s+guidelines?\b.{0,180}"
+        r"\b(?:prohibit\w*|forbid\w*|ban(?:s|ned|ning)?|"
+        r"may\s+not|shall\s+not|do(?:es)?\s+not\s+allow)\b.{0,180}"
+        r"\b(?:pledg\w*|hedg\w*)\b",
+        text,
+        re.IGNORECASE,
+    )
+    if (
+        EQUITY_AWARD_NONTRANSFER_RE.search(text)
+        or EQUITY_PLAN_PLEDGE_NOISE_PATTERN.search(text)
+    ) and not company_policy_context:
         return True
     # 純揭露已質押股數：只要沒有任何政策規範詞，直接排除
     if POSITIVE_PLEDGE_FOOTNOTE_RE.search(text) and not POLICY_SIGNAL_RE.search(text):
+        return True
+    if (
+        CHANGE_CONTROL_PLEDGE_DISCLOSURE_PATTERN.search(text)
+        or NON_POLICY_CORPORATE_HEDGING_PATTERN.search(text)
+        or STOCKHOLDER_ADVANCE_NOTICE_NOISE_PATTERN.search(text)
+        or NON_POLICY_BUSINESS_COLLATERAL_PATTERN.search(text)
+    ) and not has_policy_restriction:
         return True
     if (
         NON_POLICY_INVESTMENT_BACKGROUND_RE.search(text)

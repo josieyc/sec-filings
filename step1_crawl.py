@@ -659,6 +659,12 @@ def _merge_continued_paragraphs(parser: _ParagraphParser) -> list[tuple[str, str
 
     return merged
 
+
+def _ordered_policy_categories(categories: list[str]) -> list[str]:
+    category_set = set(categories)
+    return [category for category in TERM_PATTERNS if category in category_set]
+
+
 def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
     parser = _ParagraphParser()
     parser.feed(html_text)
@@ -752,15 +758,16 @@ def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
         if text in seen:
             continue
 
-        categories = [
+        matched_categories = [
             category
             for category, pattern in TERM_PATTERNS.items()
             if pattern.search(text)
         ]
-        has_term_match = bool(categories)
+        has_term_match = bool(matched_categories)
         is_policy_section_context = bool(active_policy_categories)
-        if is_policy_section_context:
-            categories = list(dict.fromkeys(categories + active_policy_categories))
+        categories = _ordered_policy_categories(
+            matched_categories or active_policy_categories
+        )
         if not categories:
             continue
 
@@ -779,7 +786,7 @@ def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
                 source_index,
                 tag,
                 {
-                    "categories": "；".join(categories),
+                    "categories": "；".join(_ordered_policy_categories(categories)),
                     "policy_signal": signal,
                     "paragraph": text,
                 },
@@ -807,7 +814,7 @@ def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
                 f'{previous["paragraph"]} {candidate["paragraph"]}'
             )
             previous["categories"] = "；".join(
-                dict.fromkeys(
+                _ordered_policy_categories(
                     previous["categories"].split("；")
                     + candidate["categories"].split("；")
                 )

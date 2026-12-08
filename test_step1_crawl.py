@@ -409,10 +409,144 @@ class ContinuedParagraphTests(unittest.TestCase):
             "derivative transactions",
             "derivative instruments",
             "white collar employees",
+            "White-Collar adjustment table",
         ):
             with self.subTest(text=text):
                 self.assertIsNone(anti_hedging.search(text))
         self.assertIsNotNone(anti_hedging.search("zero-cost collars"))
+
+    def test_excludes_share_pledge_amount_footnotes_without_policy_language(self) -> None:
+        footnotes = (
+            "(9) | Includes the following total amount of shares pledged as "
+            "security: 1,167,088 shares of Class A Common Stock and 41,176 "
+            "shares of Class B Common Stock.",
+            "Includes 1,144,913 shares of Class A Common Stock pledged as "
+            "security.",
+        )
+
+        for footnote in footnotes:
+            with self.subTest(footnote=footnote):
+                self.assertEqual(find_policy_paragraphs(f"<p>{footnote}</p>"), [])
+
+    def test_excludes_non_policy_financial_and_corporate_disclosures(self) -> None:
+        noise_paragraphs = (
+            "The Finance Committee reviews financial hedging programs and "
+            "investment and borrowing programs.",
+            "The Committee reviews policies relating to interest rates, "
+            "commodity hedging, and currency hedging.",
+            "ASC 815, Derivatives and Hedging governs the accounting treatment "
+            "of warrants.",
+            "Requirements for Stockholder Proposals require disclosure of "
+            "ownership or voting interests, including derivatives and hedges.",
+            "As to the stockholder giving notice, the beneficial owner reports "
+            "transactions that hedge or mitigate the economic effect of "
+            "derivative instruments.",
+            "All other ownership interests of such stockholder include "
+            "derivatives, hedged positions, and other voting interests.",
+            "Restricted Share Unit accounts are bookkeeping entries and no "
+            "obligation under the Plan is secured by any pledge of corporate "
+            "property.",
+            "The stock option plan permits shares purchased on exercise to be "
+            "pledged as collateral to pay the purchase price.",
+            "During the restriction period, the recipient may not sell, "
+            "transfer, or pledge Restricted Stock.",
+            "Shares of Restricted Stock granted may not be sold, transferred, "
+            "pledged, assigned, exchanged, or otherwise alienated.",
+            "The Company is not aware of any arrangements, including any "
+            "pledge of securities, that may result in a change in control.",
+            "No shares have been pledged as security.",
+            "The Security Agreement secures redemption obligations with "
+            "Rockstar patents serving as collateral.",
+            "Credit is extended to customers and, in general, collateral is "
+            "not required for accounts receivable.",
+        )
+
+        for paragraph in noise_paragraphs:
+            with self.subTest(paragraph=paragraph):
+                self.assertEqual(
+                    find_policy_paragraphs(f"<p>{paragraph}</p>"), []
+                )
+
+    def test_keeps_pledge_oversight_discussion_with_equity_award_context(self) -> None:
+        paragraph = (
+            "The Compensation Committee periodically reviews the pledging of "
+            "shares by the Chairman and reports to the Board. He has not sold "
+            "shares other than to cover taxes on vested restricted stock units. "
+            "His pledging actions are not designed to shift or hedge any "
+            "economic risk associated with his ownership of the Company's "
+            "shares."
+        )
+
+        candidates = find_policy_paragraphs(f"<p>{paragraph}</p>")
+
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(
+            candidates[0]["categories"],
+            "anti-pledging related term；anti-hedging related term",
+        )
+
+    def test_keeps_company_ownership_policy_with_rsu_language(self) -> None:
+        paragraph = (
+            "Shares used in fulfillment of the stock ownership guidelines may "
+            "not be pledged. Vested but mandatorily deferred RSUs may not be "
+            "pledged."
+        )
+
+        candidates = find_policy_paragraphs(f"<p>{paragraph}</p>")
+
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(
+            candidates[0]["categories"],
+            "anti-pledging related term",
+        )
+
+    def test_keeps_an_adopted_policy_near_corporate_hedging_context(self) -> None:
+        paragraph = (
+            "The insider trading policy prohibits directors from hedging "
+            "Company stock. The Finance Committee reviews interest rate "
+            "hedging programs."
+        )
+
+        candidates = find_policy_paragraphs(f"<p>{paragraph}</p>")
+
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["categories"], "anti-hedging related term")
+
+    def test_labels_quoted_call_option_policy_as_hedging_and_pledging(self) -> None:
+        paragraph = (
+            "The policy prohibits officers from buying any "
+            "\u201cput\u201d or \u201ccall\u201d options on company stock. "
+            "Officers may not pledge company stock as collateral for loans."
+        )
+
+        candidates = find_policy_paragraphs(f"<p>{paragraph}</p>")
+
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(
+            candidates[0]["categories"],
+            "anti-pledging related term；anti-hedging related term",
+        )
+
+    def test_captures_short_term_options_policy_and_distinct_pledge_rule(self) -> None:
+        html = """
+        <p>Pursuant to the securities trading policy, directors are prohibited
+        from short-term trading and option transactions in Company stock.
+        They cannot enter into any “put” or “call” options or buy or sell
+        derivatives on Company stock.</p>
+        <p>Officers are similarly prohibited from option transactions and
+        cannot enter into “put” or “call” options. The policy does not permit
+        officers to pledge Company stock as collateral for loans.</p>
+        """
+
+        candidates = find_policy_paragraphs(html)
+
+        self.assertEqual(
+            [candidate["categories"] for candidate in candidates],
+            [
+                "anti-hedging related term",
+                "anti-pledging related term；anti-hedging related term",
+            ],
+        )
 
     def test_recognizes_comma_listed_options_and_sell_shares_short(self) -> None:
         anti_hedging = TERM_PATTERNS["anti-hedging related term"]
@@ -422,6 +556,8 @@ class ContinuedParagraphTests(unittest.TestCase):
             "put, call",
             "puts and calls",
             "put or call",
+            '"put" or "call" options',
+            "\u201cput\u201d or \u201ccall\u201d options",
             "sell securities short",
             "selling common stock short",
             "selling any of the shares short",
@@ -511,12 +647,12 @@ class ContinuedParagraphTests(unittest.TestCase):
             ),
             "Hedging and Pledging Policy": (
                 "Directors and officers may not use company shares as collateral "
-                "or enter transactions that reduce ownership risk.",
+                "or enter hedging transactions that reduce ownership risk.",
                 set(TERM_PATTERNS),
             ),
             "PROHIBITION ON HEDGING AND PLEDGING": (
                 "Directors and officers may not use company shares as collateral "
-                "or enter transactions that reduce ownership risk.",
+                "or enter hedging transactions that reduce ownership risk.",
                 set(TERM_PATTERNS),
             ),
         }
@@ -536,6 +672,25 @@ class ContinuedParagraphTests(unittest.TestCase):
                             set(paragraphs[0]["categories"].split("；")),
                             expected_categories,
                         )
+
+    def test_explicit_paragraph_terms_override_joint_heading_categories(self) -> None:
+        html = """
+        <h2>Hedging and Pledging Policy</h2>
+        <p>The Company prohibits directors from engaging in hedging transactions.</p>
+        <p>The Company prohibits directors from pledging company shares.</p>
+        <p>The Company prohibits directors from hedging or pledging company shares.</p>
+        """
+
+        paragraphs = find_policy_paragraphs(html)
+
+        self.assertEqual(
+            [paragraph["categories"] for paragraph in paragraphs],
+            [
+                "anti-hedging related term",
+                "anti-pledging related term",
+                "anti-pledging related term；anti-hedging related term",
+            ],
+        )
 
 
 if __name__ == "__main__":
