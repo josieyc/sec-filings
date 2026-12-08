@@ -1,0 +1,121 @@
+@echo off
+setlocal
+cd /d "%~dp0"
+
+set "PYTHON=%~dp0.venv\Scripts\python.exe"
+set "INPUT=%~dp0DEF14A_2006_2025.xlsx"
+set "CANDIDATES=%~dp0candidates_by_year"
+set "OUTPUT=%~dp0output_by_year"
+
+if not exist "%PYTHON%" (
+    echo Project Python environment not found: %PYTHON%
+    echo Create .venv and install dependencies as described in README.md.
+    pause
+    exit /b 1
+)
+
+if not defined OPENAI_BASE_URL if not defined OLLAMA_BASE_URL (
+    set "OLLAMA_BASE_URL=http://localhost:11434/v1"
+)
+if not defined OPENAI_MODEL if not defined OLLAMA_MODEL (
+    set "OLLAMA_MODEL=llama3:latest"
+)
+
+:menu
+cls
+echo ============================================
+echo          SEC DEF 14A Policy Tool
+echo ============================================
+echo 1. Download filings and extract candidates (no LLM)
+echo 2. Analyze existing candidates (Ollama / API)
+echo 3. Full run: download and analyze (Ollama / API)
+echo 4. Exit
+echo.
+choice /c 1234 /n /m "Select an option, 1-4: "
+if errorlevel 4 goto :done
+if errorlevel 3 goto :full_run
+if errorlevel 2 goto :analyze
+if errorlevel 1 goto :crawl
+goto :menu
+
+:crawl
+set "RUN_FAILED=0"
+if not exist "%INPUT%" (
+    echo Input workbook not found: %INPUT%
+    set "RUN_FAILED=1"
+    goto :after_run
+)
+call :prompt_years
+call :prompt_sec_user_agent
+if errorlevel 1 goto :menu
+"%PYTHON%" "%~dp0step1_crawl.py" --input "%INPUT%" --output-dir "%CANDIDATES%" %YEAR_ARGS% --user-agent "%SEC_USER_AGENT%"
+if errorlevel 1 set "RUN_FAILED=1"
+goto :after_run
+
+:analyze
+set "RUN_FAILED=0"
+if not exist "%CANDIDATES%\def14a_policy_mentions_*.xlsx" (
+    echo Candidate workbooks not found: %CANDIDATES%
+    echo Run option 1 first to create them.
+    set "RUN_FAILED=1"
+    goto :after_run
+)
+call :prompt_years
+echo.
+echo Ensure Ollama is running or configure a remote API.
+"%PYTHON%" "%~dp0step2_llm.py" --input-dir "%CANDIDATES%" --output-dir "%OUTPUT%" %YEAR_ARGS%
+if errorlevel 1 set "RUN_FAILED=1"
+goto :after_run
+
+:full_run
+set "RUN_FAILED=0"
+if not exist "%INPUT%" (
+    echo Input workbook not found: %INPUT%
+    set "RUN_FAILED=1"
+    goto :after_run
+)
+call :prompt_years
+call :prompt_sec_user_agent
+if errorlevel 1 goto :menu
+echo.
+echo Ensure Ollama is running or configure a remote API.
+"%PYTHON%" "%~dp0scan_def14a_policies.py" --input "%INPUT%" --output-dir "%OUTPUT%" %YEAR_ARGS% --user-agent "%SEC_USER_AGENT%" --llm
+if errorlevel 1 set "RUN_FAILED=1"
+goto :after_run
+
+:prompt_years
+set "YEAR_ARGS="
+set "START_YEAR="
+set "END_YEAR="
+echo.
+set /p "START_YEAR=Start year (press Enter for all years): "
+if not defined START_YEAR exit /b 0
+set /p "END_YEAR=End year (press Enter to use start year): "
+if not defined END_YEAR set "END_YEAR=%START_YEAR%"
+set YEAR_ARGS=--start-year "%START_YEAR%" --end-year "%END_YEAR%"
+exit /b 0
+
+:prompt_sec_user_agent
+if defined SEC_USER_AGENT exit /b 0
+echo.
+set /p "SEC_USER_AGENT=SEC User-Agent (name and contact email): "
+if not defined SEC_USER_AGENT (
+    echo A contact-bearing SEC User-Agent is required to download filings.
+    exit /b 1
+)
+exit /b 0
+
+:after_run
+echo.
+if "%RUN_FAILED%"=="1" (
+    echo Run failed. Check the message above.
+) else (
+    echo Run completed.
+)
+echo Output folder: %OUTPUT%
+pause
+goto :menu
+
+:done
+endlocal
+exit /b 0

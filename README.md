@@ -17,11 +17,27 @@ an LLM for a separate policy assessment.
 Install the Python dependencies and configure the SEC User-Agent:
 
 ```powershell
+py -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r .\requirements.txt
 $env:SEC_USER_AGENT = "Your Name your.email@example.com"
 ```
 
 The default input workbook is `DEF14A_2006_2025.xlsx`.
+
+## Windows menu launcher
+
+Double-click `run_def14a.bat` (or run it from PowerShell) and choose:
+
+1. Download SEC filings and create candidate workbooks only.
+2. Analyze existing candidate workbooks with the configured LLM.
+3. Run both stages in one operation.
+4. Exit.
+
+The launcher uses the project `.venv`, the default input and output folders,
+and prompts for an optional year range. It asks for `SEC_USER_AGENT` when a
+download is needed. LLM choices use the environment settings described below;
+the default is local Ollama with `llama3:latest`. Its prompts use ASCII text
+to avoid Windows CMD code-page issues.
 
 ## Run the two stages separately
 

@@ -23,6 +23,180 @@ class ContinuedParagraphTests(unittest.TestCase):
             "respect to our common stock.",
         )
 
+    def test_joins_uppercase_legal_citation_fragment_and_keeps_later_exception(self) -> None:
+        html = """
+        <p>Persons subject to Section 16 of the Securities Exchange</p>
+        <p>Act of 1934, as amended (the "Exchange Act"), are prohibited from
+        holding Ampco securities in margin accounts unless</p>
+        <p>the General Counsel grants prior written approval.</p>
+        """
+
+        paragraphs = find_policy_paragraphs(html)
+
+        self.assertEqual(len(paragraphs), 1)
+        self.assertEqual(
+            paragraphs[0]["paragraph"],
+            "Persons subject to Section 16 of the Securities Exchange "
+            'Act of 1934, as amended (the "Exchange Act"), are prohibited from '
+            "holding Ampco securities in margin accounts unless the General "
+            "Counsel grants prior written approval.",
+        )
+
+    def test_does_not_join_a_list_item_to_an_unfinished_paragraph(self) -> None:
+        html = """
+        <p>Company policy prohibits hedging with</p>
+        <p>(a) transactions approved in advance by the General Counsel.</p>
+        """
+
+        paragraphs = find_policy_paragraphs(html)
+
+        self.assertEqual(len(paragraphs), 1)
+        self.assertNotIn("(a)", paragraphs[0]["paragraph"])
+
+    def test_does_not_join_a_title_case_heading_to_an_unfinished_paragraph(self) -> None:
+        html = """
+        <p>Company policy prohibits hedging with</p>
+        <p>Restricted Stock Transactions</p>
+        """
+
+        paragraphs = find_policy_paragraphs(html)
+
+        self.assertEqual(len(paragraphs), 1)
+        self.assertNotIn("Restricted Stock Transactions", paragraphs[0]["paragraph"])
+
+    def test_joins_possessive_split_across_table_rows(self) -> None:
+        html = """
+        <table>
+          <tr><td>557,131 shares are held pursuant to a shareholder's</td></tr>
+          <tr><td>agreement among Mr. Hess and a sibling. These shares have
+          been pledged by certain trusts.</td></tr>
+        </table>
+        """
+
+        paragraphs = find_policy_paragraphs(html)
+
+        self.assertEqual(len(paragraphs), 1)
+        self.assertIn(
+            "pursuant to a shareholder's agreement among Mr. Hess",
+            paragraphs[0]["paragraph"],
+        )
+        self.assertIn("These shares have been pledged", paragraphs[0]["paragraph"])
+
+    def test_preserves_policy_scope_for_html_list_items(self) -> None:
+        scope = (
+            "Our directors and officers are prohibited from engaging in the "
+            "following transactions:"
+        )
+        html = f"""
+        <p>{scope}</p>
+        <ul>
+          <li>selling short, including short sales against the box;</li>
+          <li>buying or selling put or call options; or</li>
+          <li>purchasing financial instruments that hedge or offset any
+          decrease in the market value of Company securities.</li>
+        </ul>
+        """
+
+        paragraphs = find_policy_paragraphs(html)
+
+        self.assertEqual(len(paragraphs), 3)
+        self.assertTrue(all(item["paragraph"].startswith(scope) for item in paragraphs))
+
+    def test_labels_rows_under_a_single_governance_column_header(self) -> None:
+        html = """
+        <table>
+          <tr><th>What We Don't Do</th></tr>
+          <tr><td>Permit hedging or other forms of speculative transactions
+          by employees or directors</td></tr>
+          <tr><td>Permit pledging by employees or directors</td></tr>
+        </table>
+        """
+
+        paragraphs = find_policy_paragraphs(html)
+
+        self.assertEqual(len(paragraphs), 2)
+        self.assertTrue(
+            all(
+                item["paragraph"].startswith("What We Don't Do: Permit")
+                for item in paragraphs
+            )
+        )
+
+    def test_attaches_nonstandard_external_header_and_removes_x_icon(self) -> None:
+        html = """
+        <div>Prohibited Transactions</div>
+        <table>
+          <tr>
+            <td>X</td>
+            <td>Allow hedging or pledging of our securities</td>
+          </tr>
+        </table>
+        """
+
+        paragraphs = find_policy_paragraphs(html)
+
+        self.assertEqual(len(paragraphs), 1)
+        self.assertEqual(
+            paragraphs[0]["paragraph"],
+            "What We Don't Do: Allow hedging or pledging of our securities",
+        )
+
+    def test_labels_x_marked_permit_text_without_a_recoverable_table_header(self) -> None:
+        cases = (
+            (
+                "<p>X | Allow hedging or pledging of our securities</p>",
+                "What We Don't Do: Allow hedging or pledging of our securities",
+            ),
+            (
+                "<p>Review compensation risk; X Option repricing; X Allow "
+                "hedging or pledging of our securities; X Provide perquisites</p>",
+                "What We Don't Do: Allow hedging or pledging of our securities",
+            ),
+        )
+        for html, expected in cases:
+            with self.subTest(html=html):
+                paragraphs = find_policy_paragraphs(html)
+
+                self.assertEqual(len(paragraphs), 1)
+                self.assertIn(expected, paragraphs[0]["paragraph"])
+                self.assertNotRegex(
+                    paragraphs[0]["paragraph"], r"\bX\s*(?:\|\s*)?Allow"
+                )
+
+    def test_carries_a_restriction_intro_to_each_pseudo_list_table_row(self) -> None:
+        scope = (
+            "Directors and officers are prohibited from engaging in the "
+            "following transactions:"
+        )
+        item_rows = """
+          <tr><td>Trading in puts, calls, covered calls, or other derivative
+          products involving Company securities.</td></tr>
+          <tr><td>Engaging in any hedging transaction with respect to Company
+          securities.</td></tr>
+          <tr><td>Holding Company securities in a margin account or pledging
+          Company securities as collateral for a loan.</td></tr>
+        """
+        for html in (
+            f"<p>{scope}</p><table>{item_rows}</table>",
+            f"<table><tr><td>{scope}</td></tr>{item_rows}</table>",
+        ):
+            with self.subTest(html=html):
+                paragraphs = find_policy_paragraphs(html)
+
+                self.assertEqual(len(paragraphs), 3)
+                self.assertTrue(
+                    all(item["paragraph"].startswith(scope) for item in paragraphs)
+                )
+
+    def test_keeps_a_provided_that_intro_even_without_a_policy_verb(self) -> None:
+        scope = "The Committee may grant an exception provided that:"
+        paragraphs = find_policy_paragraphs(
+            f"<p>{scope}</p><ul><li>pledging is disclosed in advance.</li></ul>"
+        )
+
+        self.assertEqual(len(paragraphs), 1)
+        self.assertTrue(paragraphs[0]["paragraph"].startswith(scope))
+
     def test_governance_table_rows_keep_column_labels_and_cell_boundaries(self) -> None:
         html = """
         <table>
@@ -164,6 +338,11 @@ class ContinuedParagraphTests(unittest.TestCase):
     def test_labels_unheaded_permit_hedging_or_pledging_entries(self) -> None:
         for text in (
             "Permit directors or officers to hedge or pledge company stock",
+            (
+                "Permit hedging or other forms of speculative transactions "
+                "by employees or directors"
+            ),
+            "Permit pledging by employees or directors",
             (
                 "Permit Hedging Transactions or Short Sales by the Management "
                 "Executive Committee or Directors: Our executives and directors "
