@@ -23,6 +23,7 @@ from common import (
     validate_user_agent,
 )
 from config import (
+    CRAWL_WORKERS_DEFAULT,
     DETAIL_OUTPUT_FIELDS,
     LOCAL_LLM_HOSTS,
     MAX_LLM_CHARS,
@@ -62,6 +63,7 @@ def scan_workbook(
     end_year: int | None = None,
     num_ctx: int = OLLAMA_CONTEXT_WINDOW_DEFAULT,
     ollama_base_url: str | None = None,
+    workers: int = CRAWL_WORKERS_DEFAULT,
 ) -> tuple[int, int]:
     if client is None:
         return crawl_workbook(
@@ -76,6 +78,7 @@ def scan_workbook(
             retry_backoff=retry_backoff,
             start_year=start_year,
             end_year=end_year,
+            workers=workers,
         )
 
     candidate_dir = os.path.join(output_dir, ".step1_candidates")
@@ -140,6 +143,12 @@ def main() -> int:
         "--resume",
         action="store_true",
         help="Resume each year's XLSX or interrupted progress; retry failed rows",
+    )
+    parser.add_argument(
+        "--workers",
+        type=int,
+        default=CRAWL_WORKERS_DEFAULT,
+        help=f"Concurrent download/parse workers (default: {CRAWL_WORKERS_DEFAULT})",
     )
     parser.add_argument(
         "--delay",
@@ -234,6 +243,8 @@ def main() -> int:
         and args.start_year > args.end_year
     ):
         parser.error("--start-year must be less than or equal to --end-year.")
+    if args.workers < 1:
+        parser.error("--workers must be 1 or greater.")
     if args.delay < 0:
         parser.error("--delay must not be negative.")
     if args.retries < 1:
@@ -284,6 +295,7 @@ def main() -> int:
             ollama_base_url=(
                 args.base_url if args.llm and is_local_ollama else None
             ),
+            workers=args.workers,
         )
     except (OSError, csv.Error, zipfile.BadZipFile, ET.ParseError, ValueError) as error:
         print(f"Could not scan workbook: {error}", file=sys.stderr)

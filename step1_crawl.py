@@ -2,16 +2,21 @@ from __future__ import annotations
 
 import argparse
 import csv
+import gzip
+import http.client
 import os
 import re
 import sys
+import threading
 import time
 import unicodedata
 import zipfile
+import zlib
+from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from html.parser import HTMLParser
 from typing import Any
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.parse import urljoin, urlsplit
 from xml.etree import ElementTree as ET
 
 from config import (
@@ -20,6 +25,7 @@ from config import (
     CHECKPOINT_EVERY,
     CLIMATE_PLEDGE_INITIATIVE_PATTERN,
     COMPLETED_STATUSES,
+    CRAWL_WORKERS_DEFAULT,
     CORPORATE_ASSET_DISPOSITION_PLEDGE_PATTERN,
     DETAIL_OUTPUT_FIELDS,
     IGNORED_TAGS,
@@ -35,7 +41,6 @@ from config import (
     TERM_PATTERNS,
     VOID_TAGS,
     WORKBOOK_DEFAULT,
-    XLSX_SNAPSHOT_EVERY,
 )
 from common import (
     _ProgressReporter,
@@ -54,14 +59,137 @@ from common import (
     is_non_policy_pledge_noise
 )
 
+class _RateLimiter:
+    """Thread-safe minimum-interval rate limiter for SEC EDGAR requests."""
+
+    def __init__(self, min_interval: float) -> None:
+        self.min_interval = max(0.0, float(min_interval))
+        self._lock = threading.Lock()
+        self._next_allowed = 0.0
+
+    def acquire(self) -> None:
+        if self.min_interval <= 0:
+            return
+        with self._lock:
+            now = time.monotonic()
+            scheduled = max(now, self._next_allowed)
+            self._next_allowed = scheduled + self.min_interval
+        wait_seconds = scheduled - now
+        if wait_seconds > 0:
+            time.sleep(wait_seconds)
+
+
+class _KeepAlivePool:
+    """Per-thread HTTP/HTTPS Keep-Alive connection cache using Python stdlib."""
+
+    def __init__(self) -> None:
+        self._connections: dict[tuple[str, str], http.client.HTTPConnection] = {}
+
+    def get_connection(
+        self, scheme: str, netloc: str, timeout: float
+    ) -> http.client.HTTPConnection:
+        key = (scheme, netloc)
+        conn = self._connections.get(key)
+        if conn is not None:
+            conn.timeout = timeout
+            return conn
+        if scheme == "https":
+            conn = http.client.HTTPSConnection(netloc, timeout=timeout)
+        elif scheme == "http":
+            conn = http.client.HTTPConnection(netloc, timeout=timeout)
+        else:
+            raise ValueError(f"Unsupported URL scheme: {scheme!r}")
+        self._connections[key] = conn
+        return conn
+
+    def drop_connection(self, scheme: str, netloc: str) -> None:
+        conn = self._connections.pop((scheme, netloc), None)
+        if conn is not None:
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def close_all(self) -> None:
+        for conn in self._connections.values():
+            try:
+                conn.close()
+            except OSError:
+                pass
+        self._connections.clear()
+
+
+def _extract_charset(content_type: str | None) -> str:
+    if not content_type:
+        return "utf-8"
+    match = re.search(r"charset=([A-Za-z0-9_.:-]+)", content_type, re.I)
+    return match.group(1).strip("'\"") if match else "utf-8"
+
+
+def _decompress_body(raw_bytes: bytes, content_encoding: str | None) -> bytes:
+    if not content_encoding:
+        return raw_bytes
+    encoding = content_encoding.casefold()
+    if "gzip" in encoding:
+        return gzip.decompress(raw_bytes)
+    if "deflate" in encoding:
+        try:
+            return zlib.decompress(raw_bytes)
+        except zlib.error:
+            return zlib.decompress(raw_bytes, -zlib.MAX_WBITS)
+    return raw_bytes
+
+
+def _http_get_once(
+    url: str,
+    headers: dict[str, str],
+    timeout: float,
+    pool: _KeepAlivePool,
+    max_redirects: int = 5,
+) -> tuple[int, http.client.HTTPMessage, bytes]:
+    current_url = url
+    for _ in range(max_redirects + 1):
+        parsed = urlsplit(current_url)
+        scheme = parsed.scheme.casefold()
+        netloc = parsed.netloc
+        path = parsed.path or "/"
+        if parsed.query:
+            path = f"{path}?{parsed.query}"
+
+        conn = pool.get_connection(scheme, netloc, timeout)
+        try:
+            conn.request("GET", path, headers=headers)
+            response = conn.getresponse()
+            raw_bytes = response.read()
+        except (http.client.RemoteDisconnected, BrokenPipeError, ConnectionResetError):
+            pool.drop_connection(scheme, netloc)
+            conn = pool.get_connection(scheme, netloc, timeout)
+            conn.request("GET", path, headers=headers)
+            response = conn.getresponse()
+            raw_bytes = response.read()
+
+        if response.status in {301, 302, 303, 307, 308}:
+            location = response.getheader("Location")
+            if not location:
+                return response.status, response.headers, raw_bytes
+            current_url = urljoin(current_url, location)
+            continue
+
+        return response.status, response.headers, raw_bytes
+
+    raise ValueError(f"Too many redirects when fetching {url}")
+
+
 def fetch_filing(
     url: str,
     user_agent: str,
     retries: int = 3,
     retry_backoff: float = 1.0,
     timeout: float = 45,
+    pool: _KeepAlivePool | None = None,
+    rate_limiter: _RateLimiter | None = None,
 ) -> str:
-    """Download an SEC filing with bounded retries for transient failures."""
+    """Download an SEC filing with stdlib Keep-Alive, gzip, and bounded retries."""
     if retries < 1:
         raise ValueError("retries must be 1 or greater.")
     if retry_backoff < 0:
@@ -70,40 +198,71 @@ def fetch_filing(
         raise ValueError("timeout must be greater than zero.")
 
     normalized_url = url.strip().replace("http://www.sec.gov/", "https://www.sec.gov/")
-    request = Request(
-        normalized_url,
-        headers={"User-Agent": user_agent, "Accept": "text/html,text/plain,*/*"},
-    )
+    headers = {
+        "User-Agent": user_agent,
+        "Accept": "text/html,text/plain,*/*",
+        "Accept-Encoding": "gzip, deflate",
+        "Connection": "keep-alive",
+    }
 
-    last_error: HTTPError | URLError | TimeoutError | OSError | ValueError | None = None
-    for attempt in range(1, retries + 1):
-        try:
-            with urlopen(request, timeout=timeout) as response:
-                charset = response.headers.get_content_charset() or "utf-8"
-                content = response.read().decode(charset, errors="replace")
+    owns_pool = pool is None
+    active_pool = pool or _KeepAlivePool()
+    last_error: Exception | None = None
+    try:
+        for attempt in range(1, retries + 1):
+            if rate_limiter is not None:
+                rate_limiter.acquire()
+            delay = retry_backoff * (2 ** (attempt - 1))
+            try:
+                status, resp_headers, raw_bytes = _http_get_once(
+                    normalized_url, headers, timeout, active_pool
+                )
+                if status >= 400:
+                    if status in {429, 500, 502, 503, 504}:
+                        retry_after = (resp_headers.get("Retry-After") or "").strip()
+                        if retry_after.isdigit():
+                            delay = max(delay, float(retry_after))
+                    raise HTTPError(
+                        normalized_url, status, f"HTTP {status}", resp_headers, None
+                    )
+                body = _decompress_body(raw_bytes, resp_headers.get("Content-Encoding"))
+                charset = _extract_charset(resp_headers.get("Content-Type"))
+                content = body.decode(charset, errors="replace")
                 if not content.strip():
                     raise ValueError("SEC returned an empty response.")
                 return content
-        except HTTPError as error:
-            last_error = error
-            transient = error.code in {429, 500, 502, 503, 504}
-            if not transient or attempt == retries:
-                raise
-        except (URLError, TimeoutError, OSError, ValueError) as error:
-            last_error = error
-            if attempt == retries:
-                raise
+            except HTTPError as error:
+                last_error = error
+                transient = error.code in {429, 500, 502, 503, 504}
+                if not transient or attempt == retries:
+                    raise
+            except (
+                http.client.HTTPException,
+                URLError,
+                TimeoutError,
+                OSError,
+                ValueError,
+                zlib.error,
+            ) as error:
+                last_error = error
+                parsed = urlsplit(normalized_url)
+                active_pool.drop_connection(parsed.scheme.casefold(), parsed.netloc)
+                if attempt == retries:
+                    raise
 
-        delay = retry_backoff * (2 ** (attempt - 1))
-        print(
-            f"Retrying SEC download in {delay:.1f}s "
-            f"(attempt {attempt}/{retries}): {last_error}",
-            file=sys.stderr,
-        )
-        if delay > 0:
-            time.sleep(delay)
+            print(
+                f"Retrying SEC download in {delay:.1f}s "
+                f"(attempt {attempt}/{retries}): {last_error}",
+                file=sys.stderr,
+            )
+            if delay > 0:
+                time.sleep(delay)
+    finally:
+        if owns_pool:
+            active_pool.close_all()
 
     raise RuntimeError("SEC download retry loop unexpectedly ended.")
+
 
 def extract_def14a_html(submission: str) -> str:
     for document in re.findall(
@@ -924,7 +1083,16 @@ def _ordered_policy_categories(categories: list[str]) -> list[str]:
     return [category for category in TERM_PATTERNS if category in category_set]
 
 
+_FAST_PREFILTER_PATTERN = re.compile(
+    r"(?:pledg|hedg|margin|collateral|short|put|call|collar|swap|forward|"
+    r"exchange\s+fund|monetization)",
+    re.I,
+)
+
+
 def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
+    if not _FAST_PREFILTER_PATTERN.search(html_text):
+        return []
     parser = _ParagraphParser()
     parser.feed(html_text)
     parser.close()
@@ -1012,8 +1180,6 @@ def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
             or parser.excluded_section_pattern.search(text)
         ):
             continue
-        if _is_non_policy_pledge_paragraph(text):
-            continue
         if text in seen:
             continue
 
@@ -1028,6 +1194,8 @@ def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
             matched_categories or active_policy_categories
         )
         if not categories:
+            continue
+        if _is_non_policy_pledge_paragraph(text):
             continue
 
         seen.add(text)
@@ -1105,6 +1273,78 @@ def find_policy_paragraphs(html_text: str) -> list[dict[str, str]]:
     )
     return paragraphs
 
+def _crawl_one_record(
+    record: dict[str, Any],
+    year_label: str,
+    user_agent: str,
+    rate_limiter: _RateLimiter,
+    retries: int,
+    retry_backoff: float,
+    thread_local: threading.local,
+    workers: int,
+) -> tuple[dict[str, Any], str, dict[str, Any], str | None]:
+    url = str(record.get("filename", "") or "").strip()
+    if not url:
+        return (
+            record,
+            year_label,
+            _result_row(
+                record,
+                status="Missing document link",
+                error="filename field is empty",
+            ),
+            None,
+        )
+
+    pool: _KeepAlivePool | None = getattr(thread_local, "pool", None)
+    if pool is None:
+        pool = _KeepAlivePool()
+        thread_local.pool = pool
+
+    try:
+        submission = fetch_filing(
+            url,
+            user_agent,
+            retries=retries,
+            retry_backoff=retry_backoff,
+            pool=pool,
+            rate_limiter=rate_limiter,
+        )
+        filing_html = extract_def14a_html(submission)
+        paragraphs = find_policy_paragraphs(filing_html)
+    except (
+        http.client.HTTPException,
+        HTTPError,
+        URLError,
+        TimeoutError,
+        OSError,
+        ValueError,
+        zlib.error,
+    ) as error:
+        result_row = _result_row(
+            record,
+            status="Download or parsing failed",
+            error=str(error),
+        )
+        error_msg = (
+            f"[{record['source_row']}] {record.get('cname', '')}: error: {error}"
+        )
+        return record, year_label, result_row, error_msg
+
+    if paragraphs:
+        result_row = _result_row(
+            record,
+            paragraphs=paragraphs,
+            status="Candidate paragraphs found",
+        )
+    else:
+        result_row = _result_row(
+            record,
+            status="No related terms found",
+        )
+    return record, year_label, result_row, None
+
+
 def scan_workbook(
     input_path: str,
     output_dir: str,
@@ -1117,19 +1357,24 @@ def scan_workbook(
     retry_backoff: float = 1.0,
     start_year: int | None = None,
     end_year: int | None = None,
+    workers: int = CRAWL_WORKERS_DEFAULT,
 ) -> tuple[int, int]:
     if start_year is not None and end_year is not None and start_year > end_year:
         raise ValueError("--start-year must be less than or equal to --end-year.")
+    if workers < 1:
+        raise ValueError("--workers must be 1 or greater.")
 
     scanned = 0
     mentions_found = 0
     records_seen = 0
     resumed_skips = 0
-    last_snapshot_scanned: int | None = None
     scan_started_at = time.monotonic()
     os.makedirs(output_dir, exist_ok=True)
     year_states: dict[str, dict[str, Any]] = {}
     progress = _ProgressReporter()
+    rate_limiter = _RateLimiter(delay)
+    thread_local = threading.local()
+    in_flight_keys: set[str] = set()
 
     def print_progress(record: dict[str, Any], year_label: str) -> None:
         elapsed = time.monotonic() - scan_started_at
@@ -1142,171 +1387,150 @@ def scan_workbook(
             flush=True,
         )
 
-    try:
-        for record in read_workbook_records(input_path, start_row, end_row):
-            records_seen += 1
-            progress.update(f"Reading Excel row {record['source_row']}")
-            year = _filing_year(record.get("filedate", ""))
-            if (start_year is not None or end_year is not None) and year is None:
-                if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
-                    print_progress(record, "out-of-range")
-                continue
-            if start_year is not None and year is not None and year < start_year:
-                if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
-                    print_progress(record, f"{year:04d}")
-                continue
-            if end_year is not None and year is not None and year > end_year:
-                if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
-                    print_progress(record, f"{year:04d}")
-                continue
+    def handle_completed_future(future: Future[tuple[dict[str, Any], str, dict[str, Any], str | None]]) -> None:
+        nonlocal scanned, mentions_found
+        record, year_label, result_row, error_msg = future.result()
+        primary_key = result_row["PRIMARY KEY"]
+        in_flight_keys.discard(primary_key)
+        state = year_states[year_label]
 
-            year_label = f"{year:04d}" if year is not None else "unknown"
-            new_year_state = False
-            if year_label not in year_states:
-                new_year_state = True
-                output_path = _year_output_path(output_dir, year)
-                main_progress_path, detail_progress_path = _progress_paths(output_path)
-                processed_rows = (
-                    _read_processed_rows(
-                        output_path, main_progress_path, detail_progress_path
-                    )
-                    if resume
-                    else set()
-                )
-                file_mode = "a" if resume else "w"
-                main_file = open(
-                    main_progress_path, file_mode, encoding="utf-8-sig", newline=""
-                )
-                detail_file = open(
-                    detail_progress_path, file_mode, encoding="utf-8-sig", newline=""
-                )
-                main_writer = csv.DictWriter(
-                    main_file, fieldnames=MAIN_OUTPUT_FIELDS
-                )
-                detail_writer = csv.DictWriter(
-                    detail_file, fieldnames=DETAIL_OUTPUT_FIELDS
-                )
-                if not resume:
-                    main_writer.writeheader()
-                    detail_writer.writeheader()
-                elif processed_rows:
-                    print(
-                        f"Resuming {year_label}: skipping {len(processed_rows)} "
-                        "completed spreadsheet row(s).",
-                        flush=True,
-                    )
-                year_states[year_label] = {
-                    "output_path": output_path,
-                    "main_progress_path": main_progress_path,
-                    "detail_progress_path": detail_progress_path,
-                    "main_file": main_file,
-                    "detail_file": detail_file,
-                    "main_writer": main_writer,
-                    "detail_writer": detail_writer,
-                    "processed_rows": processed_rows,
-                    "dirty": True,
-                }
+        scanned += 1
+        if error_msg:
+            print(error_msg, file=sys.stderr)
+        elif result_row["Scan Status"] == "Candidate paragraphs found":
+            mentions_found += 1
 
-            state = year_states[year_label]
-            primary_key = _primary_key(record)
-            if primary_key in state["processed_rows"]:
-                resumed_skips += 1
-                if new_year_state:
-                    progress.update(
-                        f"Creating workbook for year {year_label} from resume data"
-                    )
-                    _snapshot_years({year_label: state})
-                if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
-                    print_progress(record, year_label)
-                continue
-
-            scanned += 1
+        state["main_writer"].writerow(
+            {field: result_row.get(field, "") for field in MAIN_OUTPUT_FIELDS}
+        )
+        state["detail_writer"].writerows(_detail_rows(result_row))
+        state["dirty"] = True
+        if result_row["Scan Status"] in COMPLETED_STATUSES:
+            state["processed_rows"].add(primary_key)
+        if scanned % CHECKPOINT_EVERY == 0:
             progress.update(
-                f"Processing Excel row {record['source_row']} "
-                f"(year={year_label}, CIK={record.get('cik', '')})"
+                f"Flushing recovery progress for {len(year_states)} year(s)"
             )
-            url = str(record.get("filename", "") or "").strip()
-            if not url:
-                result_row = _result_row(
-                    record,
-                    status="Missing document link",
-                    error="filename field is empty",
+            _flush_year_progress(year_states)
+        if scanned == 1 or scanned % PROGRESS_EVERY == 0:
+            print_progress(record, year_label)
+
+    max_in_flight = max(workers * 4, 16)
+    pending: set[Future[tuple[dict[str, Any], str, dict[str, Any], str | None]]] = set()
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers) as executor:
+            for record in read_workbook_records(input_path, start_row, end_row):
+                records_seen += 1
+                progress.update(f"Reading Excel row {record['source_row']}")
+                year = _filing_year(record.get("filedate", ""))
+                if (start_year is not None or end_year is not None) and year is None:
+                    if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
+                        print_progress(record, "out-of-range")
+                    continue
+                if start_year is not None and year is not None and year < start_year:
+                    if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
+                        print_progress(record, f"{year:04d}")
+                    continue
+                if end_year is not None and year is not None and year > end_year:
+                    if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
+                        print_progress(record, f"{year:04d}")
+                    continue
+
+                year_label = f"{year:04d}" if year is not None else "unknown"
+                if year_label not in year_states:
+                    output_path = _year_output_path(output_dir, year)
+                    main_progress_path, detail_progress_path = _progress_paths(
+                        output_path
+                    )
+                    processed_rows = (
+                        _read_processed_rows(
+                            output_path, main_progress_path, detail_progress_path
+                        )
+                        if resume
+                        else set()
+                    )
+                    file_mode = "a" if resume else "w"
+                    main_file = open(
+                        main_progress_path, file_mode, encoding="utf-8-sig", newline=""
+                    )
+                    detail_file = open(
+                        detail_progress_path, file_mode, encoding="utf-8-sig", newline=""
+                    )
+                    main_writer = csv.DictWriter(
+                        main_file, fieldnames=MAIN_OUTPUT_FIELDS
+                    )
+                    detail_writer = csv.DictWriter(
+                        detail_file, fieldnames=DETAIL_OUTPUT_FIELDS
+                    )
+                    if not resume:
+                        main_writer.writeheader()
+                        detail_writer.writeheader()
+                    elif processed_rows:
+                        print(
+                            f"Resuming {year_label}: skipping {len(processed_rows)} "
+                            "completed spreadsheet row(s).",
+                            flush=True,
+                        )
+                    year_states[year_label] = {
+                        "output_path": output_path,
+                        "main_progress_path": main_progress_path,
+                        "detail_progress_path": detail_progress_path,
+                        "main_file": main_file,
+                        "detail_file": detail_file,
+                        "main_writer": main_writer,
+                        "detail_writer": detail_writer,
+                        "processed_rows": processed_rows,
+                        "dirty": True,
+                    }
+
+                state = year_states[year_label]
+                primary_key = _primary_key(record)
+                if primary_key in state["processed_rows"] or primary_key in in_flight_keys:
+                    resumed_skips += 1
+                    if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
+                        print_progress(record, year_label)
+                    continue
+
+                in_flight_keys.add(primary_key)
+                progress.update(
+                    f"Crawling {len(pending) + 1} in-flight filing(s) "
+                    f"(latest row={record['source_row']}, year={year_label})"
                 )
-            else:
-                if scanned > 1 and delay:
-                    time.sleep(delay)
-                try:
-                    progress.update(
-                        f"Downloading SEC filing for Excel row {record['source_row']} "
-                        f"(year={year_label})"
-                    )
-                    submission = fetch_filing(
-                        url,
-                        user_agent,
-                        retries=retries,
-                        retry_backoff=retry_backoff,
-                    )
-                    progress.update(
-                        f"Parsing SEC filing for Excel row {record['source_row']} "
-                        f"(year={year_label})"
-                    )
-                    filing_html = extract_def14a_html(submission)
-                    paragraphs = find_policy_paragraphs(filing_html)
-                except (HTTPError, URLError, TimeoutError, OSError, ValueError) as error:
-                    result_row = _result_row(
+                pending.add(
+                    executor.submit(
+                        _crawl_one_record,
                         record,
-                        status="Download or parsing failed",
-                        error=str(error),
+                        year_label,
+                        user_agent,
+                        rate_limiter,
+                        retries,
+                        retry_backoff,
+                        thread_local,
+                        workers,
                     )
-                    print(
-                        f"[{record['source_row']}] {record.get('cname', '')}: "
-                        f"error: {error}",
-                        file=sys.stderr,
-                    )
-                else:
-                    if paragraphs:
-                        mentions_found += 1
-                        result_row = _result_row(
-                            record,
-                            paragraphs=paragraphs,
-                            status="Candidate paragraphs found",
-                        )
-                    else:
-                        result_row = _result_row(
-                            record,
-                            status="No related terms found",
-                        )
-
-            state["main_writer"].writerow(
-                {field: result_row.get(field, "") for field in MAIN_OUTPUT_FIELDS}
-            )
-            state["detail_writer"].writerows(_detail_rows(result_row))
-            state["dirty"] = True
-            if result_row["Scan Status"] in COMPLETED_STATUSES:
-                state["processed_rows"].add(primary_key)
-            if scanned % CHECKPOINT_EVERY == 0:
-                progress.update(
-                    f"Flushing recovery progress for {len(year_states)} year(s)"
                 )
-                _flush_year_progress(year_states)
-            if new_year_state:
-                progress.update(f"Saving first workbook snapshot for {year_label}")
-                _snapshot_years({year_label: state})
-            if scanned % XLSX_SNAPSHOT_EVERY == 0:
-                progress.update(
-                    f"Saving XLSX snapshots for {len(year_states)} year(s)"
-                )
-                _snapshot_years(year_states)
-                last_snapshot_scanned = scanned
-            if records_seen == 1 or records_seen % PROGRESS_EVERY == 0:
-                print_progress(record, year_label)
+                if len(pending) >= max_in_flight:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    for completed in done:
+                        handle_completed_future(completed)
 
-        if year_states and last_snapshot_scanned != scanned:
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                for completed in done:
+                    handle_completed_future(completed)
+
+        if year_states:
             progress.update(f"Saving final workbooks for {len(year_states)} year(s)")
             _snapshot_years(year_states)
     finally:
         progress.close()
         for state in year_states.values():
+            try:
+                state["main_file"].flush()
+                state["detail_file"].flush()
+            except OSError:
+                pass
             state["main_file"].close()
             state["detail_file"].close()
 
@@ -1325,6 +1549,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--start-year", type=int)
     parser.add_argument("--end-year", type=int)
     parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--workers", type=int, default=CRAWL_WORKERS_DEFAULT)
     parser.add_argument("--delay", type=float, default=0.12)
     parser.add_argument("--retries", type=int, default=3)
     parser.add_argument("--retry-backoff", type=float, default=1.0)
@@ -1351,6 +1576,8 @@ def main(argv: list[str] | None = None) -> int:
         and args.start_year > args.end_year
     ):
         parser.error("--start-year must be less than or equal to --end-year.")
+    if args.workers < 1:
+        parser.error("--workers must be 1 or greater.")
     if args.delay < 0:
         parser.error("--delay must not be negative.")
     if args.retries < 1:
@@ -1376,6 +1603,7 @@ def main(argv: list[str] | None = None) -> int:
             retry_backoff=args.retry_backoff,
             start_year=args.start_year,
             end_year=args.end_year,
+            workers=args.workers,
         )
     except (OSError, csv.Error, zipfile.BadZipFile, ET.ParseError, ValueError) as error:
         print(f"Could not crawl workbook: {error}", file=sys.stderr)
