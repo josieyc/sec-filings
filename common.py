@@ -239,6 +239,39 @@ def normalize_for_match(text: str) -> str:
     text = re.sub(r"[^A-Za-z0-9\s']", " ", text)
     return re.sub(r"\s+", " ", text).strip().lower()
 
+def encode_matched_categories(categories: str | list[str]) -> str:
+    """Encode matched policy categories as 1, 2, or 3 for workbook storage."""
+    if isinstance(categories, str):
+        category_set = set(categories.replace("；", ";").split(";"))
+    else:
+        category_set = set(categories)
+    category_set = {category.strip() for category in category_set if category.strip()}
+    has_pledging = "anti-pledging related term" in category_set
+    has_hedging = "anti-hedging related term" in category_set
+    if has_pledging and has_hedging:
+        return "3"
+    if has_pledging:
+        return "1"
+    if has_hedging:
+        return "2"
+    return "0"
+
+def decode_matched_categories(categories: str) -> set[str]:
+    """Decode workbook category codes while preserving support for old text values."""
+    value = str(categories or "").strip()
+    if value == "1":
+        return {"anti-pledging related term"}
+    if value == "2":
+        return {"anti-hedging related term"}
+    if value == "3":
+        return {
+            "anti-pledging related term",
+            "anti-hedging related term",
+        }
+    if value == "0":
+        return set()
+    return {category.strip() for category in value.replace("；", ";").split(";") if category.strip()}
+
 def _result_row(
     record: dict[str, Any],
     *,
@@ -319,7 +352,7 @@ def _detail_rows(result: dict[str, Any]) -> list[dict[str, str]]:
                 "CIK": result["CIK"],
                 "FILEDATE": result["FILEDATE"],
                 "Paragraph Number": str(paragraph_number),
-                "Matched Category": paragraph["categories"],
+                "Matched Category": encode_matched_categories(paragraph["categories"]),
                 "Original Relevant Paragraph": paragraph["paragraph"],
             }
         )

@@ -44,6 +44,7 @@ from config import (
 from common import (
     _ProgressReporter,
     _filing_year,
+    decode_matched_categories,
     _progress_paths,
     _remove_progress_files,
     _read_processed_rows,
@@ -870,7 +871,14 @@ def process_candidate_workbooks(
                     ]
                     paragraphs = [
                         {
-                            "categories": str(detail.get("Matched Category", "")),
+                            "categories": "；".join(
+                                category
+                                for category in POLICY_CATEGORY_NAMES
+                                if category
+                                in decode_matched_categories(
+                                    str(detail.get("Matched Category", ""))
+                                )
+                            ),
                             "paragraph": str(
                                 detail.get("Original Relevant Paragraph", "")
                             ),

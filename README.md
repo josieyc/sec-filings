@@ -52,6 +52,11 @@ to avoid Windows CMD code-page issues.
 Step 1 downloads filings from SEC, extracts relevant paragraphs, and writes
 candidate workbooks without calling an LLM. To scan only one year:
 
+In candidate workbooks, `Matched Category` uses compact numeric codes:
+`1` = anti-pledging, `2` = anti-hedging, and `3` = both. `0` is used for
+non-policy/no-related-term rows. Step 2 decodes these codes automatically
+and also remains compatible with older workbooks containing full category text.
+
 ```powershell
 .\.venv\Scripts\python.exe .\step1_crawl.py `
   --input .\DEF14A_2006_2025.xlsx `
