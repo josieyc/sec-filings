@@ -107,6 +107,13 @@ commit API keys.
 The combined command runs Step 1 by default. Add `--llm` to run Step 2 after
 the crawl:
 
+`run_def14a.bat` enables `--resume` for all three run modes, so interrupted
+downloads or LLM analyses continue from existing progress on the next run.
+
+Choose menu option `4` to start the full workbook from scratch. It asks for
+confirmation, removes existing candidate/final XLSX and `.progress` files
+from the configured directories, and then runs without `--resume`.
+
 ```powershell
 .\.venv\Scripts\python.exe .\scan_def14a_policies.py `
   --input .\DEF14A_2006_2025.xlsx `
